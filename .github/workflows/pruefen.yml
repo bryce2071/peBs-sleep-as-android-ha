@@ -1,0 +1,36 @@
+name: Prüfen
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  hacs:
+    name: HACS / Marketplace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: hacs/action@main
+        with:
+          category: plugin
+          ignore: brands description images topics
+
+  syntax:
+    name: JavaScript-Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: cp sleep-as-android-karte.js "$RUNNER_TEMP/karte.mjs" && node --check "$RUNNER_TEMP/karte.mjs"
+
+  tests:
+    name: Tests der Auswertung
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: TZ=UTC node tests/karte_test.js

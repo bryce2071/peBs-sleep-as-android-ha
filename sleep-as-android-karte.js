@@ -1,0 +1,3183 @@
+/*
+ * peBs Sleep as Android – Schlafkarte für Home Assistant
+ *
+ * Wertet alles aus, was Sleep as Android an Home Assistant liefert:
+ *  - die Ereignisse der Integration „Sleep as Android“ (Webhook): Schlaf-Tracking, Schlafphasen, Wecker, smartes
+ *    Aufwecken, Geräuscherkennung, Schlafgesundheit, Schlaflied, Hinweise sowie „Nächster Wecker“ und „Wecker-Label“.
+ *    Sie kommen aus dem Verlauf (Recorder, Standard 10 Tage) und laufen live weiter, solange die Karte offen ist.
+ *  - die Nächte, die die App in einen Kalender schreibt (Einstellungen → Dienste → Kalender, in Home Assistant z. B. über
+ *    die Google-Kalender-Integration): Schlafdauer, Tiefschlaf, Zyklen, Geräusche, Schnarchen, Kommentar, Ort und die
+ *    kleine Verlaufsgrafik – so weit zurück, wie der Kalender reicht.
+ *
+ *   type: custom:sleep-as-android-karte
+ *   titel: Schlaf                          Überschrift
+ *   kalender: calendar.sleep_as_android    Kalender mit den Nächten der App (leer = automatisch suchen)
+ *   geraet: <Geräte-ID>                    Gerät der Integration (leer = das mit den neuesten Ereignissen)
+ *   naechte: 10                            Nächte im Verlauf (3 bis 60)
+ *   ziel_stunden: 7.5                      Ziel-Schlafdauer für Schlafqualität und Schlafdefizit
+ *
+ * Alles wird in der Karte berechnet; die Werte verlassen Home Assistant nur, wenn du sie teilst oder Claude fragst.
+ */
+const SAA_VERSION = "1.0.0";
+const SAA_HERKUNFT = "peBs Sleep as Android";
+
+const SAA_MIN = 6e4;
+const SAA_STD = 36e5;
+const SAA_TAG = 864e5;
+const SAA_STANDARD = { titel: "Schlaf", naechte: 10, ziel_stunden: 7.5 };
+const SAA_GROSS_TAGE = 3; // Geräusche und Schlafgesundheit (Hunderte Meldungen je Nacht) zuerst nur für die letzten Nächte
+const SAA_FEHLSTART_MIN = 30; // kürzere Tracking-Abschnitte zählen nicht als Nacht
+const SAA_SCHNARCH_SEK = 30; // eine Schnarch-Meldung steht für 30 Sekunden (so rechnet auch die App)
+
+// Übersetzungsschlüssel der Integration → Rolle in der Karte
+const SAA_ROLLEN = {
+  sleep_tracking: "tracking", sleep_phase: "phase", alarm_clock: "wecker", smart_wakeup: "smart",
+  sound_event: "geraeusch", sleep_health: "gesundheit", lullaby: "schlaflied", user_notification: "hinweis",
+  jet_lag_prevention: "jetlag", next_alarm: "naechster", alarm_label: "label",
+};
+// Ersatz: Erkennung über die Ereignistypen, falls ein Übersetzungsschlüssel fehlt
+const SAA_SIGNATUR = [["tracking", "stopped"], ["phase", "deep_sleep"], ["wecker", "alert_dismiss"], ["smart", "smart_period"],
+  ["geraeusch", "snore"], ["gesundheit", "apnea_alarm"], ["schlaflied", "volume_down"], ["hinweis", "time_to_bed_alarm_alert"],
+  ["jetlag", "jet_lag_start"]];
+const SAA_EREIGNIS_ROLLEN = ["tracking", "phase", "wecker", "smart", "geraeusch", "gesundheit", "schlaflied", "hinweis", "jetlag"];
+const SAA_GROSS = ["geraeusch", "gesundheit"];
+
+const SAA_PHASE = { awake: "wach", not_awake: "leicht", light_sleep: "leicht", deep_sleep: "tief", rem: "rem" };
+const SAA_PHASEN = {
+  wach: { name: "Wach", farbe: "#ff9800", stufe: 3 },
+  rem: { name: "REM", farbe: "#ab47bc", stufe: 2 },
+  leicht: { name: "Leichtschlaf", farbe: "#64b5f6", stufe: 1 },
+  tief: { name: "Tiefschlaf", farbe: "#3949ab", stufe: 0 },
+};
+const SAA_GERAEUSCHE = {
+  snore: { name: "Schnarchen", farbe: "#e53935" }, talk: { name: "Reden", farbe: "#26a69a" },
+  cough: { name: "Husten", farbe: "#8d6e63" }, laugh: { name: "Lachen", farbe: "#fbc02d" }, baby: { name: "Baby", farbe: "#ec407a" },
+};
+const SAA_WT = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
+const SAA_WT_LANG = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
+
+// ----- Hilfsfunktionen --------------------------------------------------------------------------------------------
+
+function saaEsc(s) {
+  return String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function saaZahl(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  const n = parseFloat(String(v === null || v === undefined ? "" : v).replace(",", "."));
+  return Number.isFinite(n) ? n : null;
+}
+
+function saaFmt(v, n = 0) {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "–";
+  return v.toLocaleString("de-DE", { minimumFractionDigits: n, maximumFractionDigits: n });
+}
+
+function saaTz(hass) {
+  const tz = hass && hass.config && hass.config.time_zone;
+  if (!tz) return undefined;
+  try {
+    new Intl.DateTimeFormat("de-DE", { timeZone: tz });
+    return tz;
+  } catch (e) {
+    return undefined;
+  }
+}
+
+const saaFormate = new Map();
+function saaTeile(ms, tz) {
+  const k = tz || "";
+  let f = saaFormate.get(k);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23", weekday: "short" });
+    saaFormate.set(k, f);
+  }
+  const p = {};
+  for (const x of f.formatToParts(new Date(ms))) p[x.type] = x.value;
+  const h = +p.hour === 24 ? 0 : +p.hour;
+  return { j: +p.year, m: +p.month, t: +p.day, h, min: +p.minute,
+    wt: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(p.weekday), key: `${p.year}-${p.month}-${p.day}` };
+}
+
+function saaUhr(ms, tz) {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "–";
+  const p = saaTeile(ms, tz);
+  return `${String(p.h).padStart(2, "0")}:${String(p.min).padStart(2, "0")}`;
+}
+
+function saaKeyTeile(key) {
+  const [j, m, t] = String(key).split("-").map(Number);
+  return { j, m, t, wt: new Date(Date.UTC(j, m - 1, t)).getUTCDay() };
+}
+
+function saaKeyPlus(key, n) {
+  const p = saaKeyTeile(key);
+  return new Date(Date.UTC(p.j, p.m - 1, p.t + n)).toISOString().slice(0, 10);
+}
+
+function saaTagText(key, lang = false) {
+  const p = saaKeyTeile(key);
+  return `${(lang ? SAA_WT_LANG : SAA_WT)[p.wt]} ${p.t}.${p.m}.`;
+}
+
+// Nacht = Datum des Morgens: Schlafbeginn plus 9 Stunden (21 Uhr → nächster Tag, 3 Uhr → derselbe Tag)
+function saaNachtKey(ms, tz) {
+  return saaTeile(ms + 9 * SAA_STD, tz).key;
+}
+
+function saaDauer(min, kurz = false) {
+  if (min === null || min === undefined || !Number.isFinite(min)) return "–";
+  const m = Math.round(min);
+  if (kurz && Math.abs(m) < 60) return `${m} min`;
+  const vz = m < 0 ? "−" : "";
+  const a = Math.abs(m);
+  return `${vz}${Math.floor(a / 60)}:${String(a % 60).padStart(2, "0")} h`;
+}
+
+function saaProzent(v) {
+  return v === null || v === undefined || !Number.isFinite(v) ? "–" : `${saaFmt(v)} %`;
+}
+
+// Uhrzeit als Minuten ab 12 Uhr mittags (18 Uhr = 360, Mitternacht = 720, 6 Uhr = 1080) – für Schnitt und Streuung
+function saaAbMittag(ms, tz) {
+  const p = saaTeile(ms, tz);
+  return ((p.h + 12) % 24) * 60 + p.min;
+}
+
+function saaUhrAbMittag(min) {
+  if (min === null || min === undefined || !Number.isFinite(min)) return "–";
+  const m = Math.round(min) % 1440;
+  const h = (Math.floor(m / 60) + 12) % 24;
+  return `${String(h).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+
+function saaSchnitt(werte) {
+  const w = werte.filter((x) => x !== null && x !== undefined && Number.isFinite(x));
+  return w.length ? w.reduce((s, x) => s + x, 0) / w.length : null;
+}
+
+function saaStreuung(werte) {
+  const w = werte.filter((x) => x !== null && x !== undefined && Number.isFinite(x));
+  if (w.length < 2) return null;
+  const m = w.reduce((s, x) => s + x, 0) / w.length;
+  return Math.sqrt(w.reduce((s, x) => s + (x - m) * (x - m), 0) / w.length);
+}
+
+// ----- Entitäten finden -------------------------------------------------------------------------------------------
+
+function saaRolleAusTypen(st) {
+  const typen = st && st.attributes && st.attributes.event_types;
+  if (!Array.isArray(typen)) return null;
+  const s = SAA_SIGNATUR.find(([, t]) => typen.includes(t));
+  return s ? s[0] : null;
+}
+
+function saaNeuestes(states, g) {
+  let t = 0;
+  for (const eid of Object.values(g.rollen)) {
+    const st = states[eid];
+    if (!st || !eid.startsWith("event.")) continue;
+    const x = Date.parse(st.state);
+    if (Number.isFinite(x) && x > t) t = x;
+  }
+  return t;
+}
+
+// Alle Geräte der Integration „Sleep as Android“ mit ihren Entitäten; gewählt wird das eingestellte Gerät oder das
+// mit den neuesten Ereignissen.
+function saaEntitaeten(hass, cfg) {
+  const reg = (hass && hass.entities) || {};
+  const states = (hass && hass.states) || {};
+  const geraete = new Map();
+  for (const e of Object.values(reg)) {
+    if (!e || e.platform !== "sleep_as_android" || !states[e.entity_id]) continue;
+    const id = e.device_id || "ohne";
+    if (!geraete.has(id)) geraete.set(id, { id, rollen: {} });
+    const rolle = SAA_ROLLEN[e.translation_key] || saaRolleAusTypen(states[e.entity_id]);
+    if (rolle && !geraete.get(id).rollen[rolle]) geraete.get(id).rollen[rolle] = e.entity_id;
+  }
+  if (!geraete.size) {
+    // ohne Entitätsregister (z. B. sehr alte Version): über die Ereignistypen der event-Entitäten
+    const g = { id: "ohne", rollen: {} };
+    for (const [eid, st] of Object.entries(states)) {
+      if (!eid.startsWith("event.")) continue;
+      const r = saaRolleAusTypen(st);
+      if (r && !g.rollen[r]) g.rollen[r] = eid;
+    }
+    if (Object.keys(g.rollen).length) geraete.set("ohne", g);
+  }
+  const liste = [...geraete.values()].filter((g) => g.rollen.tracking || g.rollen.phase || g.rollen.wecker);
+  let wahl = cfg && cfg.geraet ? liste.find((g) => g.id === cfg.geraet) || null : null;
+  if (!wahl && liste.length) wahl = liste.map((g) => ({ g, t: saaNeuestes(states, g) })).sort((a, b) => b.t - a.t)[0].g;
+  const name = (g) => {
+    const d = hass && hass.devices && hass.devices[g.id];
+    return (d && (d.name_by_user || d.name)) || "Sleep as Android";
+  };
+  return { gewaehlt: wahl, geraete: liste.map((g) => ({ id: g.id, name: name(g) })) };
+}
+
+function saaKalenderFinden(hass, cfg) {
+  const states = (hass && hass.states) || {};
+  if (cfg && cfg.kalender) return states[cfg.kalender] ? cfg.kalender : null;
+  const ids = Object.keys(states).filter((e) => e.startsWith("calendar."));
+  const name = (e) => String((states[e].attributes && states[e].attributes.friendly_name) || "");
+  return ids.find((e) => /sleep/i.test(e) || /sleep/i.test(name(e)))
+    || ids.find((e) => /schlaf/i.test(e) || /schlaf/i.test(name(e))) || null;
+}
+
+// ----- Kalendereinträge der App lesen -----------------------------------------------------------------------------
+
+const SAA_KAL_FELDER = [
+  [/^(schlafdauer|sleep duration|sleep length|duration|dauer)$/, "dauer", "zeit"],
+  [/^(tiefschlaf|deep sleep|deep)$/, "tief", "zahl"],
+  [/^(zyklen|cycles)$/, "zyklen", "zahl"],
+  [/^(geräusche|geraeusche|noise|noise level)$/, "geraeusche", "zahl"],
+  [/^(schnarchen|snoring)$/, "schnarchen", "zeit"],
+  [/^(kommentieren|kommentar|kommentare|comment|comments)$/, "kommentar", "text"],
+  [/^(ort|location|geo)$/, "ort", "text"],
+  [/^(bewertung|rating)$/, "bewertung", "bewertung"],
+];
+const SAA_BLOECKE = /^[▁▂▃▄▅▆▇█░ ]+$/;
+
+function saaZeitText(s) {
+  const t = String(s);
+  const m = t.match(/(\d+)\s*[:h]\s*(\d{1,2})/);
+  if (m) return +m[1] * 60 + +m[2];
+  const h = t.match(/^(\d+(?:[.,]\d+)?)\s*h$/i);
+  if (h) return saaZahl(h[1]) * 60;
+  return saaZahl(t); // „45 min“ → 45
+}
+
+// Ein Kalendereintrag der App → { start, ende, dauer (min), tief (%), zyklen, geraeusche (%), schnarchen (min), … }
+function saaKalenderLesen(ev) {
+  if (!ev) return null;
+  const ms = (x) => (x ? Date.parse(x.dateTime || x.date || x) : NaN);
+  const start = ms(ev.start);
+  const ende = ms(ev.end);
+  if (!Number.isFinite(start) || !Number.isFinite(ende) || ende <= start) return null;
+  const r = { uid: ev.uid || String(start), start, ende, titel: ev.summary || "", weitere: [], graph: "" };
+  const text = String(ev.description || "").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  for (const zeile of text.split(/\r?\n/)) {
+    const z = zeile.trim();
+    if (!z) continue;
+    if (SAA_BLOECKE.test(z) && /[▁▂▃▄▅▆▇█]/.test(z)) {
+      r.graph = z.replace(/ /g, "");
+      continue;
+    }
+    const m = z.match(/^([^:\t]+?)\s*:+\s*(.*)$/);
+    if (!m) continue;
+    const name = m[1].trim();
+    const wert = m[2].trim();
+    if (!wert) continue;
+    const feld = SAA_KAL_FELDER.find(([re]) => re.test(name.toLowerCase()));
+    if (!feld) {
+      r.weitere.push({ name, wert });
+      continue;
+    }
+    const [, key, art] = feld;
+    if (art === "zeit") r[key] = saaZeitText(wert);
+    else if (art === "zahl") r[key] = saaZahl(wert);
+    else if (art === "bewertung") r[key] = (wert.match(/★/g) || []).length || saaZahl(wert);
+    else r[key] = wert;
+  }
+  if (r.kommentar) {
+    r.tags = r.kommentar.match(/#[\wäöüßÄÖÜ-]+/g) || [];
+    r.notiz = r.kommentar.replace(/#[\wäöüßÄÖÜ-]+/g, "").replace(/\s+/g, " ").trim();
+  }
+  // Ohne Zeile „Schnarchen“, aber mit Geräuschmessung: kein Schnarchen erkannt
+  if (r.schnarchen === undefined && r.geraeusche !== undefined && r.geraeusche !== null) r.schnarchen = 0;
+  return r;
+}
+
+// Blockgrafik der App → Stufen 0 (keine Daten) bis 4 (ganz oben)
+function saaGraphStufen(graph) {
+  const stufe = { "▁": 1, "▂": 2, "▃": 2, "▄": 3, "▅": 3, "▆": 3, "▇": 4, "█": 4 };
+  return [...String(graph || "")].map((c) => stufe[c] || 0);
+}
+
+// ----- Ereignisse aus dem Verlauf ---------------------------------------------------------------------------------
+
+function saaEindeutig(liste) {
+  const ges = new Set();
+  const out = [];
+  for (const e of liste.slice().sort((a, b) => a.t - b.t)) {
+    const k = `${e.t}|${e.typ}`;
+    if (!ges.has(k)) {
+      ges.add(k);
+      out.push(e);
+    }
+  }
+  return out;
+}
+
+// Antwort von history/history_during_period → { rolle: [{ t, typ }] }. Der Zustand einer event-Entität ist der
+// Zeitpunkt des Ereignisses; Neustarts schreiben denselben Zustand noch einmal – die zählen nicht doppelt.
+function saaEreignisseAusVerlauf(antwort, eidRolle) {
+  const out = {};
+  for (const [eid, zeilen] of Object.entries(antwort || {})) {
+    const rolle = eidRolle[eid];
+    if (!rolle) continue;
+    const liste = out[rolle] || (out[rolle] = []);
+    let typ = null;
+    for (const z of zeilen || []) {
+      const a = z.a || z.attributes;
+      if (a && Object.prototype.hasOwnProperty.call(a, "event_type")) typ = a.event_type;
+      const t = Date.parse(z.s !== undefined ? z.s : z.state);
+      if (Number.isFinite(t) && typ) liste.push({ t, typ });
+    }
+  }
+  for (const r of Object.keys(out)) out[r] = saaEindeutig(out[r]);
+  return out;
+}
+
+function saaMischen(ziel, neu) {
+  for (const [r, l] of Object.entries(neu || {})) ziel[r] = saaEindeutig([...(ziel[r] || []), ...l]);
+  return ziel;
+}
+
+// ----- Daten laden (gemeinsamer Zwischenspeicher je Gerät und Kalender) -------------------------------------------
+
+const SAA_SPEICHER = new Map();
+
+function saaIso(ms) {
+  return new Date(ms).toISOString();
+}
+
+function saaVerlauf(hass, eids, von, bis) {
+  if (!eids.length || bis <= von) return Promise.resolve({});
+  return hass.callWS({
+    type: "history/history_during_period", start_time: saaIso(von), end_time: saaIso(bis), entity_ids: eids,
+    include_start_time_state: false, significant_changes_only: false, minimal_response: false, no_attributes: false,
+  });
+}
+
+function saaKalenderHolen(hass, kalender, von, bis) {
+  if (!kalender || !hass.states[kalender]) return Promise.resolve([]);
+  return hass.callApi("GET", `calendars/${kalender}?start=${encodeURIComponent(saaIso(von))}&end=${encodeURIComponent(saaIso(bis))}`)
+    .then((liste) => (Array.isArray(liste) ? liste.map(saaKalenderLesen)
+      .filter((k) => k && ((k.dauer !== undefined && k.dauer !== null) || k.graph)) : []));
+}
+
+function saaRollenListe(rollen, nur) {
+  const eidRolle = {};
+  const eids = [];
+  for (const r of nur) {
+    const eid = rollen[r];
+    if (!eid) continue;
+    eidRolle[eid] = r;
+    eids.push(eid);
+  }
+  return { eids, eidRolle };
+}
+
+// Ist der Kalender nicht lesbar, geht es ohne ihn weiter (Hinweis in der Karte)
+function saaKalenderSicher(d, hass, kalender, von, bis) {
+  return saaKalenderHolen(hass, kalender, von, bis).then((k) => {
+    d.kalenderFehler = null;
+    return k;
+  }).catch((e) => {
+    d.kalenderFehler = `Kalender nicht lesbar: ${(e && (e.message || e.code)) || e}`;
+    return null;
+  });
+}
+
+function saaSpeicher(schluessel) {
+  let d = SAA_SPEICHER.get(schluessel);
+  if (!d) {
+    d = { schluessel, ereignisse: {}, kalender: [], kleinVon: null, grossFenster: [], bis: 0, geladen: 0,
+      kalenderGeladen: 0, laedt: null, fehler: null, kalenderFehler: null, stand: 0, karten: new Set() };
+    SAA_SPEICHER.set(schluessel, d);
+  }
+  return d;
+}
+
+// Alles neu: kleine Ereignisse für alle Nächte, Geräusche und Schlafgesundheit für die letzten Nächte, Kalender
+async function saaVollLaden(d, hass, rollen, kalender, naechte, jetzt = Date.now()) {
+  const von = jetzt - (naechte + 1) * SAA_TAG;
+  const grossVon = jetzt - SAA_GROSS_TAGE * SAA_TAG;
+  const klein = saaRollenListe(rollen, SAA_EREIGNIS_ROLLEN.filter((r) => !SAA_GROSS.includes(r)));
+  const gross = saaRollenListe(rollen, SAA_GROSS);
+  const [a, b, k] = await Promise.all([
+    saaVerlauf(hass, klein.eids, von, jetzt),
+    saaVerlauf(hass, gross.eids, grossVon, jetzt),
+    saaKalenderSicher(d, hass, kalender, von - SAA_TAG, jetzt + SAA_TAG),
+  ]);
+  const ev = saaEreignisseAusVerlauf(a, klein.eidRolle);
+  saaMischen(ev, saaEreignisseAusVerlauf(b, gross.eidRolle));
+  d.ereignisse = ev;
+  if (k) d.kalender = k;
+  d.kleinVon = von;
+  d.grossFenster = [[grossVon, jetzt]];
+  d.bis = jetzt;
+  d.geladen = jetzt;
+  d.kalenderGeladen = jetzt;
+  d.stand += 1;
+}
+
+// Nur das Neue seit dem letzten Laden (und den Kalender)
+async function saaNeuesLaden(d, hass, rollen, kalender, jetzt = Date.now()) {
+  const ab = Math.max(d.bis - 10 * SAA_MIN, jetzt - 3 * SAA_TAG);
+  const alle = saaRollenListe(rollen, SAA_EREIGNIS_ROLLEN);
+  const [a, k] = await Promise.all([
+    saaVerlauf(hass, alle.eids, ab, jetzt),
+    saaKalenderSicher(d, hass, kalender, (d.kleinVon || jetzt - 11 * SAA_TAG) - SAA_TAG, jetzt + SAA_TAG),
+  ]);
+  saaMischen(d.ereignisse, saaEreignisseAusVerlauf(a, alle.eidRolle));
+  if (k) d.kalender = k;
+  const letztes = d.grossFenster[d.grossFenster.length - 1];
+  if (letztes && letztes[1] >= ab) letztes[1] = jetzt;
+  else d.grossFenster.push([ab, jetzt]);
+  d.bis = jetzt;
+  d.geladen = jetzt;
+  d.kalenderGeladen = jetzt;
+  d.stand += 1;
+}
+
+// Geräusche und Schlafgesundheit einer älteren Nacht nachladen
+async function saaGrossNachladen(d, hass, rollen, von, bis) {
+  const gross = saaRollenListe(rollen, SAA_GROSS);
+  const a = await saaVerlauf(hass, gross.eids, von, bis);
+  saaMischen(d.ereignisse, saaEreignisseAusVerlauf(a, gross.eidRolle));
+  d.grossFenster.push([von, bis]);
+  d.stand += 1;
+}
+
+function saaGrossDa(d, von, bis) {
+  return d.grossFenster.some(([a, b]) => a <= von + SAA_MIN && b >= bis - SAA_MIN);
+}
+
+// Neues Ereignis direkt aus dem Zustand der event-Entität (live, ohne Abfrage)
+function saaLiveEreignis(d, rolle, st) {
+  const t = Date.parse(st && st.state);
+  const typ = st && st.attributes && st.attributes.event_type;
+  if (!Number.isFinite(t) || !typ) return false;
+  const l = d.ereignisse[rolle] || (d.ereignisse[rolle] = []);
+  if (l.some((e) => e.t === t && e.typ === typ)) return false;
+  l.push({ t, typ });
+  l.sort((a, b) => a.t - b.t);
+  if (t > d.bis && d.bis && t - d.bis < 15 * SAA_MIN) {
+    d.bis = t;
+    const letztes = d.grossFenster[d.grossFenster.length - 1];
+    if (letztes) letztes[1] = Math.max(letztes[1], t);
+  }
+  d.stand += 1;
+  return true;
+}
+
+// ----- Auswertung -------------------------------------------------------------------------------------------------
+
+// Tracking-Abschnitte: Start (oder Weiter) bis Stopp; ein offener Abschnitt läuft noch
+function saaSitzungen(tracking) {
+  const out = [];
+  let offen = null;
+  for (const e of tracking || []) {
+    if (e.typ === "started" || e.typ === "resumed") {
+      if (!offen) offen = { start: e.t, ende: null, pausen: 0, starts: 1, live: false };
+      else if (e.typ === "started") offen.starts += 1;
+    } else if (e.typ === "paused") {
+      if (offen) offen.pausen += 1;
+    } else if (e.typ === "stopped" && offen) {
+      offen.ende = e.t;
+      out.push(offen);
+      offen = null;
+    }
+  }
+  if (offen) {
+    offen.live = true;
+    out.push(offen);
+  }
+  return out;
+}
+
+// Schlafphasen als Abschnitte: jede Meldung gilt bis zur nächsten; bis zur ersten Meldung zählt „wach“
+function saaSegmente(phasen, von, bis) {
+  const seg = [];
+  let art = "wach";
+  let ab = von;
+  for (const e of phasen || []) {
+    if (e.t < von) continue;
+    if (e.t > bis) break;
+    const neu = SAA_PHASE[e.typ];
+    if (!neu || neu === art) continue;
+    if (e.t > ab) seg.push({ von: ab, bis: e.t, art });
+    art = neu;
+    ab = Math.max(ab, e.t);
+  }
+  if (bis > ab) seg.push({ von: ab, bis, art });
+  return seg;
+}
+
+// Wachphasen nach dem ersten Einschlafen; liegt dazwischen weniger als 3 Minuten Schlaf, zählen sie als eine.
+// Das Aufwachen am Ende der Nacht zählt nicht.
+function saaWachPhasen(segmente, ende) {
+  const erst = segmente.find((s) => s.art !== "wach");
+  if (!erst) return [];
+  const out = [];
+  for (const s of segmente) {
+    if (s.art !== "wach" || s.von <= erst.von || s.bis <= s.von || s.bis >= ende - SAA_MIN) continue;
+    const l = out[out.length - 1];
+    if (l && s.von - l.bis < 3 * SAA_MIN) l.bis = s.bis;
+    else out.push({ von: s.von, bis: s.bis });
+  }
+  return out;
+}
+
+function saaIm(liste, von, bis) {
+  return (liste || []).filter((e) => e.t >= von && e.t <= bis);
+}
+
+// Schnarch-Meldungen zu Abschnitten zusammenfassen (Lücke bis 90 s)
+function saaEpisoden(liste, luecke = 90e3, dauer = SAA_SCHNARCH_SEK * 1e3) {
+  const out = [];
+  for (const e of liste) {
+    const l = out[out.length - 1];
+    if (l && e.t - l.bis <= luecke) {
+      l.bis = e.t;
+      l.n += 1;
+    } else {
+      out.push({ von: e.t, bis: e.t, n: 1 });
+    }
+  }
+  for (const x of out) x.ende = x.bis + dauer;
+  return out;
+}
+
+// Nächte aus Kalender und Tracking bilden. Gibt es für eine Nacht einen Kalendereintrag der App, gilt nur er (die App
+// hat dann schon aussortiert); sonst zählen die Tracking-Abschnitte ab 30 Minuten.
+function saaNaechte(d, tz, jetzt) {
+  const ev = d.ereignisse || {};
+  const sitz = saaSitzungen(ev.tracking);
+  const kal = (d.kalender || []).slice().sort((a, b) => a.start - b.start);
+  const proNacht = new Map();
+  const dazu = (key, e) => {
+    if (!proNacht.has(key)) proNacht.set(key, []);
+    proNacht.get(key).push(e);
+  };
+  const benutzt = new Set();
+  for (const k of kal) {
+    const s = sitz.find((x) => x.start <= k.start + 2 * SAA_MIN && (x.ende === null ? jetzt : x.ende) >= k.start - SAA_MIN);
+    if (s) benutzt.add(s);
+    dazu(saaNachtKey(k.start, tz), { start: k.start, ende: k.ende, kal: k, sitzung: s || null });
+  }
+  const mitKalender = new Set(proNacht.keys());
+  for (const s of sitz) {
+    if (benutzt.has(s)) continue;
+    const ende = s.ende === null ? jetzt : s.ende;
+    const key = saaNachtKey(s.start, tz);
+    if (mitKalender.has(key) && !s.live) continue;
+    if (!s.live && ende - s.start < SAA_FEHLSTART_MIN * SAA_MIN) continue;
+    if (kal.some((k) => k.start < ende && k.ende > s.start)) continue;
+    dazu(key, { start: s.start, ende, kal: null, sitzung: s });
+  }
+  const naechte = [];
+  for (const [key, eintraege] of proNacht) {
+    eintraege.sort((a, b) => a.start - b.start);
+    const kalEintraege = eintraege.filter((e) => e.kal);
+    const liste = kalEintraege.length && !eintraege.some((e) => e.sitzung && e.sitzung.live && !e.kal) ? kalEintraege : eintraege;
+    const n = {
+      key, eintraege: liste,
+      schlafStart: Math.min(...liste.map((e) => e.start)),
+      schlafEnde: Math.max(...liste.map((e) => e.ende)),
+      bettStart: Math.min(...liste.map((e) => (e.sitzung ? Math.min(e.sitzung.start, e.start) : e.start))),
+      bettEnde: Math.max(...liste.map((e) => (e.sitzung && e.sitzung.ende !== null ? Math.max(e.sitzung.ende, e.ende) : e.ende))),
+      live: liste.some((e) => e.sitzung && e.sitzung.live),
+      kalender: liste.every((e) => e.kal),
+      pausen: liste.reduce((s, e) => s + (e.sitzung ? e.sitzung.pausen : 0), 0),
+    };
+    if (n.live) n.bettEnde = jetzt;
+    // kürzere Tracking-Abschnitte davor (bis 10 h) und verworfene Abschnitte dieser Nacht
+    const vorher = sitz.filter((s) => !liste.some((e) => e.sitzung === s) && s.start < n.bettStart
+      && s.start >= n.bettStart - 10 * SAA_STD && saaNachtKey(s.start, tz) === key);
+    n.fehlstarts = vorher.length;
+    n.fehlstartVon = vorher.length ? vorher[0].start : null;
+    n.fehlstartBis = vorher.length ? Math.max(...vorher.map((s) => (s.ende === null ? jetzt : s.ende))) : null;
+    naechte.push(n);
+  }
+  return naechte.sort((a, b) => a.schlafStart - b.schlafStart);
+}
+
+// Werte einer Nacht aus Kalender und Ereignissen
+function saaNachtAuswerten(n, d, zielMin, jetzt) {
+  const ev = d.ereignisse || {};
+  const kalender = n.eintraege.filter((e) => e.kal).map((e) => e.kal);
+  const mitPhasen = d.kleinVon !== null && d.kleinVon <= n.bettStart && (ev.phase || []).length > 0;
+  n.imBett = (n.bettEnde - n.bettStart) / SAA_MIN;
+  n.segmente = mitPhasen ? saaSegmente(ev.phase, n.bettStart, n.bettEnde) : [];
+  // Phasen-Minuten innerhalb der Schlafzeit (laut App bzw. Tracking)
+  const min = { wach: 0, leicht: 0, tief: 0, rem: 0 };
+  for (const s of n.segmente) {
+    const a = Math.max(s.von, n.schlafStart);
+    const b = Math.min(s.bis, n.schlafEnde);
+    if (b > a) min[s.art] += (b - a) / SAA_MIN;
+  }
+  const phasenSumme = min.wach + min.leicht + min.tief + min.rem;
+  n.phasenMin = phasenSumme > 0 ? min : null;
+  n.wachPhasen = saaWachPhasen(n.segmente, n.bettEnde);
+  // Schlafdauer, Tiefschlaf & Co.: Kalender der App, sonst aus den Live-Phasen
+  if (kalender.length && kalender.every((k) => k.dauer !== undefined && k.dauer !== null)) {
+    n.quelle = "kalender";
+    n.dauer = kalender.reduce((s, k) => s + k.dauer, 0);
+    const gew = (feld) => {
+      const mit = kalender.filter((k) => k[feld] !== undefined && k[feld] !== null);
+      if (!mit.length) return null;
+      const g = mit.reduce((s, k) => s + k.dauer, 0);
+      return g > 0 ? mit.reduce((s, k) => s + k[feld] * k.dauer, 0) / g : mit[0][feld];
+    };
+    n.tief = gew("tief");
+    n.geraeusche = gew("geraeusche");
+    const summe = (feld) => (kalender.every((k) => k[feld] === undefined || k[feld] === null) ? null
+      : kalender.reduce((s, k) => s + (k[feld] || 0), 0));
+    n.zyklen = summe("zyklen");
+    n.schnarchen = summe("schnarchen");
+    const bew = kalender.map((k) => k.bewertung).filter((x) => x !== undefined && x !== null);
+    n.bewertung = bew.length ? saaSchnitt(bew) : null;
+    n.kommentar = kalender.map((k) => k.kommentar).filter(Boolean).join(" · ");
+    n.tags = [...new Set(kalender.flatMap((k) => k.tags || []))];
+    n.notiz = kalender.map((k) => k.notiz).filter(Boolean).join(" · ");
+    n.ort = kalender.map((k) => k.ort).filter(Boolean)[0] || null;
+    n.weitere = kalender.flatMap((k) => k.weitere || []);
+    n.graph = kalender.map((k) => ({ von: k.start, bis: k.ende, stufen: saaGraphStufen(k.graph) })).filter((g) => g.stufen.length);
+  } else if (n.phasenMin) {
+    n.quelle = "live";
+    const erst = n.segmente.find((s) => s.art !== "wach");
+    if (erst) n.schlafStart = Math.max(n.schlafStart, erst.von);
+    n.dauer = (n.phasenMin.leicht + n.phasenMin.tief + n.phasenMin.rem);
+    n.tief = n.dauer > 0 ? n.phasenMin.tief / n.dauer * 100 : null;
+    n.graph = [];
+  } else {
+    n.quelle = "tracking";
+    n.dauer = null;
+    n.graph = [];
+  }
+  if (n.quelle !== "kalender") {
+    n.zyklen = null;
+    n.geraeusche = null;
+    n.bewertung = null;
+    n.tags = [];
+    n.weitere = [];
+  }
+  n.rem = n.phasenMin && n.dauer ? n.phasenMin.rem / (n.phasenMin.leicht + n.phasenMin.tief + n.phasenMin.rem || 1) * 100 : null;
+  n.leicht = n.phasenMin && n.dauer ? n.phasenMin.leicht / (n.phasenMin.leicht + n.phasenMin.tief + n.phasenMin.rem || 1) * 100 : null;
+  n.einschlafen = n.schlafStart > n.bettStart ? (n.schlafStart - n.bettStart) / SAA_MIN : 0;
+  n.effizienz = n.dauer !== null && n.imBett > 0 ? Math.min(100, n.dauer / n.imBett * 100) : null;
+  // Aufgewacht: Live-Phasen, sonst die Blockgrafik der App (oberste Stufe)
+  if (n.segmente.length) {
+    n.aufwachen = n.wachPhasen.length;
+    n.aufwachenQuelle = "live";
+  } else if (n.graph && n.graph.length) {
+    n.aufwachen = n.graph.reduce((s, g) => s + g.stufen.reduce((a, x, i, arr) => a + (x === 4 && arr[i - 1] !== 4 ? 1 : 0), 0), 0);
+    n.aufwachenQuelle = "grafik";
+  } else {
+    n.aufwachen = null;
+    n.aufwachenQuelle = null;
+  }
+  // Geräusche und Schlafgesundheit (nur wo geladen)
+  n.mitGeraeuschen = saaGrossDa(d, n.schlafStart, n.schlafEnde) && (n.schlafEnde <= d.bis + SAA_MIN || n.live);
+  const gv = n.schlafStart;
+  const gb = n.schlafEnde;
+  if (n.mitGeraeuschen) {
+    const ger = saaIm(ev.geraeusch, gv, gb);
+    n.geraeuschZahl = {};
+    for (const e of ger) n.geraeuschZahl[e.typ] = (n.geraeuschZahl[e.typ] || 0) + 1;
+    n.schnarchEpisoden = saaEpisoden(ger.filter((e) => e.typ === "snore"));
+    n.schnarchenLive = (n.geraeuschZahl.snore || 0) * SAA_SCHNARCH_SEK / 60;
+    n.geraeuschListe = ger.filter((e) => e.typ !== "snore");
+    const ges = saaIm(ev.gesundheit, gv, gb);
+    n.antiSchnarchen = ges.filter((e) => e.typ === "antisnoring");
+    n.apnoe = ges.filter((e) => e.typ === "apnea_alarm");
+    if (n.schnarchen === null || n.schnarchen === undefined) n.schnarchen = n.schnarchenLive;
+  } else {
+    n.geraeuschZahl = null;
+    n.schnarchEpisoden = [];
+    n.schnarchenLive = null;
+    n.geraeuschListe = [];
+    n.antiSchnarchen = null;
+    n.apnoe = null;
+    if (n.schnarchen === undefined) n.schnarchen = null;
+  }
+  // Wecker, smartes Aufwecken, Schlaflied, Hinweise
+  const mitKlein = d.kleinVon !== null && d.kleinVon <= n.bettStart;
+  if (mitKlein) {
+    const w = saaIm(ev.wecker, n.schlafStart - SAA_STD, n.bettEnde + 30 * SAA_MIN);
+    const klingeln = w.filter((e) => e.typ === "alert_start");
+    const aus = w.filter((e) => e.typ === "alert_dismiss");
+    n.wecker = klingeln.length || aus.length ? {
+      klingeln: klingeln.map((e) => e.t), erst: klingeln.length ? klingeln[0].t : null,
+      schlummern: w.filter((e) => e.typ === "snooze_clicked").map((e) => e.t),
+      aus: aus.length ? aus[aus.length - 1].t : null,
+      uebersprungen: w.some((e) => e.typ === "skip_next"),
+    } : null;
+    const sm = saaIm(ev.smart, n.schlafStart, n.bettEnde + 5 * SAA_MIN);
+    const vor = sm.filter((e) => e.typ === "before_smart_period");
+    const ab = sm.filter((e) => e.typ === "smart_period");
+    n.smart = vor.length || ab.length ? { vorher: vor.length ? vor[0].t : null, ab: ab.length ? ab[0].t : null } : null;
+    const lied = saaIm(ev.schlaflied, n.bettStart - SAA_STD, n.bettEnde);
+    const liedStart = lied.find((e) => e.typ === "start");
+    const liedStopp = liedStart ? lied.find((e) => e.typ === "stop" && e.t >= liedStart.t) : null;
+    n.schlaflied = liedStart ? { start: liedStart.t, stopp: liedStopp ? liedStopp.t : null, leiser: lied.some((e) => e.typ === "volume_down") } : null;
+    const hin = saaIm(ev.hinweis, n.bettStart - 4 * SAA_STD, n.bettEnde);
+    n.hinweise = hin;
+    const jet = saaIm(ev.jetlag, n.bettStart - 12 * SAA_STD, n.bettEnde);
+    n.jetlag = jet;
+  } else {
+    n.wecker = null;
+    n.smart = null;
+    n.schlaflied = null;
+    n.hinweise = [];
+    n.jetlag = [];
+  }
+  n.qualitaet = saaQualitaet(n, zielMin);
+  return n;
+}
+
+// Schlafqualität 0–100 (eigene Schätzung der Karte): Dauer 40, Tiefschlaf 25, Durchschlafen 20, Schnarchen 15
+function saaQualitaet(n, zielMin) {
+  if (n.dauer === null || n.dauer === undefined) return null;
+  const teile = [{ name: "Schlafdauer", max: 40, punkte: 40 * Math.min(1, n.dauer / zielMin),
+    text: `${saaDauer(n.dauer)} von ${saaDauer(zielMin)} Ziel` }];
+  if (n.tief !== null && n.tief !== undefined) {
+    teile.push({ name: "Tiefschlaf", max: 25, punkte: 25 * Math.min(1, n.tief / 30), text: `${saaFmt(n.tief)} %, volle Punkte ab 30 %` });
+  }
+  if (n.effizienz !== null && n.effizienz !== undefined) {
+    teile.push({ name: "Durchschlafen", max: 20, punkte: 20 * Math.max(0, Math.min(1, (n.effizienz - 70) / 25)),
+      text: `${saaFmt(n.effizienz)} % der Zeit im Bett geschlafen, volle Punkte ab 95 %, keine unter 70 %` });
+  }
+  if (n.schnarchen !== null && n.schnarchen !== undefined && n.dauer > 0) {
+    const a = Math.min(100, n.schnarchen / n.dauer * 100);
+    teile.push({ name: "Schnarchen", max: 15, punkte: 15 * (1 - Math.min(1, a / 50)), text: `${saaFmt(a)} % der Schlafzeit, keine Punkte ab 50 %` });
+  }
+  const max = teile.reduce((s, t) => s + t.max, 0);
+  const summe = teile.reduce((s, t) => s + t.punkte, 0);
+  const punkte = Math.round(summe / max * 100);
+  return { punkte, stufe: punkte >= 80 ? "gut" : punkte >= 60 ? "mittel" : "schlecht", teile, vollstaendig: max === 100 };
+}
+
+function saaStufeFarbe(stufe) {
+  return stufe === "gut" ? "#43a047" : stufe === "mittel" ? "#fb8c00" : stufe === "schlecht" ? "#e53935" : "var(--secondary-text-color)";
+}
+
+// Alles für die Anzeige: Nächte der letzten Tage (auch leere), gewählte Nacht, Schnitt
+function saaAnalyse(d, tz, jetzt, cfg) {
+  const zielMin = (saaZahl(cfg.ziel_stunden) || SAA_STANDARD.ziel_stunden) * 60;
+  const anzahl = Math.max(3, Math.min(60, Math.round(saaZahl(cfg.naechte) || SAA_STANDARD.naechte)));
+  const alle = saaNaechte(d, tz, jetzt).map((n) => saaNachtAuswerten(n, d, zielMin, jetzt));
+  const proKey = new Map(alle.map((n) => [n.key, n]));
+  const live = alle.find((n) => n.live) || null;
+  const heute = saaTeile(jetzt, tz).key;
+  let letzter = live ? live.key : heute;
+  for (const n of alle) if (n.key > letzter) letzter = n.key;
+  const keys = [];
+  for (let i = anzahl - 1; i >= 0; i -= 1) keys.push(saaKeyPlus(letzter, -i));
+  const im = keys.map((k) => proKey.get(k)).filter(Boolean);
+  const mitDauer = im.filter((n) => n.dauer !== null && !n.live);
+  const sieben = new Set(keys.slice(-7));
+  const schnitt = {
+    naechte: mitDauer.length,
+    dauer: saaSchnitt(mitDauer.map((n) => n.dauer)),
+    tief: saaSchnitt(mitDauer.map((n) => n.tief)),
+    schnarchen: saaSchnitt(mitDauer.map((n) => n.schnarchen)),
+    effizienz: saaSchnitt(mitDauer.map((n) => n.effizienz)),
+    qualitaet: saaSchnitt(mitDauer.map((n) => (n.qualitaet ? n.qualitaet.punkte : null))),
+    aufwachen: saaSchnitt(mitDauer.map((n) => n.aufwachen)),
+    einschlafen: saaSchnitt(mitDauer.map((n) => n.einschlafen)),
+    bett: saaSchnitt(mitDauer.map((n) => saaAbMittag(n.bettStart, tz))),
+    auf: saaSchnitt(mitDauer.map((n) => saaAbMittag(n.bettEnde, tz))),
+    bettStreuung: saaStreuung(mitDauer.map((n) => saaAbMittag(n.bettStart, tz))),
+    schlummern: saaSchnitt(mitDauer.filter((n) => n.wecker).map((n) => n.wecker.schlummern.length)),
+    defizit: mitDauer.filter((n) => sieben.has(n.key)).reduce((s, n) => s + Math.max(0, zielMin - n.dauer), 0),
+    defizitNaechte: mitDauer.filter((n) => sieben.has(n.key)).length,
+  };
+  return { alle, proKey, keys, live, zielMin, anzahl, schnitt, letzter };
+}
+
+// ------------------------------------------------------------------ Markieren und kopieren (gleich in allen peBs-Karten)
+// Home Assistant sperrt im Dashboard das Markieren (hui-root: user-select:none). Der Baustein macht Texte und Zahlen der
+// Karte wieder markierbar (am Handy lange drücken, am Rechner ziehen oder doppelklicken); Knöpfe, Reiter und Schalter
+// bleiben ausgenommen. Solange etwas markiert oder ein Zettel offen ist, hält halten() das Neuzeichnen an und holt es
+// danach nach. Der Klick am Ende einer Markierung löst nichts aus. In Diagrammen öffnet ein Tipp auf einen Teil mit
+// data-tip (HTML) oder SVG-<title> einen Zettel mit den Werten: Er bleibt stehen, bis woanders getippt wird, lässt sich
+// markieren und kopiert mit „Kopieren“ alles. zeigen(html|{text}, ereignis, element[, behaelter]) öffnet ihn auch für eigene Tooltips.
+// Optionen: nurIn = nur diese Teile markierbar, tips = eigene Tooltips der Karte (bei offenem Zettel ausgeblendet),
+// aktionen = weitere Teile, die selbst etwas tun (dort kein Zettel), titel = auch der Hinweistext (title) von HTML-Teilen.
+class PebsMarkieren {
+  constructor(wurzel, optionen = {}) {
+    this.wurzel = wurzel;
+    this.opt = optionen;
+    this.wartet = new Map(); // aufgeschobenes Neuzeichnen, je Aufruf nur das letzte
+    this.zettelEl = null;
+    this.tippsBlatt = null;
+    try {
+      const blatt = new CSSStyleSheet();
+      blatt.replaceSync(PebsMarkieren.stil(optionen));
+      const neu = [blatt];
+      if (optionen.tips) {
+        this.tippsBlatt = new CSSStyleSheet();
+        this.tippsBlatt.replaceSync(`${optionen.tips} { visibility:hidden !important; }`);
+        this.tippsBlatt.disabled = true;
+        neu.push(this.tippsBlatt);
+      }
+      wurzel.adoptedStyleSheets = [...(wurzel.adoptedStyleSheets || []), ...neu];
+    } catch (e) {
+      /* ältere Browser: ohne eigenen Stil */
+    }
+    if (!wurzel || typeof wurzel.addEventListener !== "function") return; // ohne echtes DOM (Tests)
+    wurzel.addEventListener("pointerdown", (e) => this._runter(e), true);
+    wurzel.addEventListener("click", (e) => this._klickVorher(e), true);
+    wurzel.addEventListener("click", (e) => this._klickNachher(e));
+    PebsMarkieren.global();
+  }
+
+  static stil(o) {
+    return `${o.nurIn || ":host"} { -webkit-user-select:text; user-select:text; -webkit-touch-callout:default; }
+    ${PebsMarkieren.NICHT_MARKIERBAR} { -webkit-user-select:none; user-select:none; }
+    input, textarea, [contenteditable]:not([contenteditable="false"]) { -webkit-user-select:text; user-select:text; }
+    .pebs-mk-zettel { position:absolute; z-index:30; box-sizing:border-box; min-width:130px; max-width:min(300px, calc(100% - 8px));
+      padding:8px 10px 6px; border-radius:10px; border:1px solid var(--divider-color, #ddd); text-align:left; white-space:normal;
+      background:var(--card-background-color, var(--ha-card-background, #fff)); color:var(--primary-text-color, #212121);
+      box-shadow:0 4px 14px rgba(0,0,0,.22); font-size:.82rem; line-height:1.4; font-weight:normal; letter-spacing:normal;
+      -webkit-user-select:text; user-select:text; pointer-events:auto; cursor:auto; }
+    .pebs-mk-inhalt { overflow-wrap:anywhere; }
+    .pebs-mk-inhalt.pebs-mk-text { white-space:pre-line; }
+    .pebs-mk-leiste { display:flex; justify-content:flex-end; gap:6px; margin-top:6px; }
+    .pebs-mk-zettel button { all:unset; display:inline-flex; align-items:center; box-sizing:border-box; padding:3px 10px; min-height:26px;
+      border-radius:13px; border:1px solid var(--divider-color, #ddd); font:inherit; font-size:.78rem; line-height:1.2;
+      color:var(--primary-color, #03a9f4); background:transparent; cursor:pointer; -webkit-user-select:none; user-select:none; }
+    .pebs-mk-zettel button:focus-visible { outline:2px solid var(--primary-color, #03a9f4); outline-offset:1px; }
+    .pebs-mk-zettel button.pebs-mk-zu { color:var(--secondary-text-color, #727272); }`;
+  }
+
+  // Markierter Text in dieser Karte?
+  markiert() {
+    let s = null;
+    try {
+      s = this.wurzel.getSelection ? this.wurzel.getSelection() : document.getSelection();
+    } catch (e) {
+      s = null;
+    }
+    if (!s || s.isCollapsed || !s.rangeCount || !String(s).trim()) return false;
+    const drin = (n) => !!n && (n === this.wurzel.host || this.wurzel.contains(n));
+    if (drin(s.anchorNode) || drin(s.focusNode)) return true;
+    try {
+      const r = s.getComposedRanges ? s.getComposedRanges({ shadowRoots: [this.wurzel] })[0] : null;
+      return !!r && (drin(r.startContainer) || drin(r.endContainer));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  belegt() {
+    if (this.zettelEl && !this.zettelEl.isConnected) this.zettelZu(false);
+    return !!this.zettelEl || this.markiert();
+  }
+
+  // Am Anfang des Neuzeichnens: if (this._mk.halten(() => this._render())) return; – später kommt jeder Aufruf einmal dran
+  halten(weiter) {
+    if (!this.belegt()) return false;
+    const k = String(weiter);
+    this.wartet.delete(k);
+    this.wartet.set(k, weiter);
+    PebsMarkieren.wartende.add(this);
+    return true;
+  }
+
+  nachholen() {
+    if (PebsMarkieren.unten || this.belegt()) return;
+    PebsMarkieren.wartende.delete(this);
+    const alle = [...this.wartet.values()];
+    this.wartet.clear();
+    alle.forEach((f) => {
+      try {
+        f();
+      } catch (e) {
+        console.error(e);
+      }
+    });
+  }
+
+  // Knopf antippen beendet die Markierung, damit er wirkt; in Text tippen erledigt der Browser selbst
+  _runter(e) {
+    if (e.button || !this.markiert()) return;
+    let weg = !!this.opt.nurIn;
+    for (const el of e.composedPath()) {
+      if (el === this.wurzel) break;
+      if (!el || el.nodeType !== 1) continue;
+      if (el.matches(PebsMarkieren.STEUERUNG)) {
+        weg = true;
+        break;
+      }
+      const st = getComputedStyle(el);
+      const us = st.userSelect || st.webkitUserSelect;
+      if (us && us !== "auto") {
+        weg = us === "none";
+        break;
+      }
+    }
+    if (weg) {
+      try {
+        document.getSelection().removeAllRanges();
+      } catch (e2) {
+        /* nichts */
+      }
+    }
+  }
+
+  // Ende einer Markierung (ziehen, doppelt oder dreifach klicken): nicht auf- und zuklappen oder auswählen
+  _klickVorher(e) {
+    if (e.button || !this.markiert()) return;
+    let zusammenfassung = false;
+    for (const el of e.composedPath()) {
+      if (el === this.wurzel) break;
+      if (!el || el.nodeType !== 1) continue;
+      if (el.matches(PebsMarkieren.STEUERUNG)) return;
+      if (el.localName === "summary") zusammenfassung = true;
+    }
+    e.stopImmediatePropagation();
+    e.stopPropagation();
+    if (zusammenfassung) e.preventDefault();
+  }
+
+  _klickNachher(e) {
+    if (e.button || this.markiert()) return;
+    let quelle = null;
+    for (const el of e.composedPath()) {
+      if (el === this.wurzel) break;
+      if (!el || el.nodeType !== 1) continue;
+      if (el.classList.contains("pebs-mk-zettel") || el.matches(PebsMarkieren.AKTION)) return;
+      if (this.opt.aktionen && el.matches(this.opt.aktionen)) return;
+      if (!quelle) quelle = PebsMarkieren.quelle(el, this.opt.titel);
+    }
+    if (!quelle) return;
+    // erst nach den Klick-Handlern der Karte: zeichnet sie dabei neu, war es eine Aktion – dann kein Zettel
+    const pfad = e.composedPath();
+    const ort = { clientX: e.clientX, clientY: e.clientY, composedPath: () => pfad };
+    setTimeout(() => {
+      if (quelle.el.isConnected && !this.markiert()) {
+        this.zeigen(quelle.html != null ? quelle.html : { text: quelle.text }, ort, quelle.el);
+      }
+    }, 0);
+  }
+
+  static quelle(el, mitTitel) {
+    const tip = el.getAttribute("data-tip");
+    if (tip && tip.trim()) return { el, html: tip };
+    if (typeof SVGElement !== "undefined" && el instanceof SVGElement) {
+      const t = [...el.children].find((k) => k.localName === "title");
+      const text = t ? t.textContent.trim() : "";
+      if (text) return { el, text };
+    }
+    const titel = mitTitel ? (el.getAttribute("title") || "").trim() : "";
+    return titel ? { el, text: titel } : null;
+  }
+
+  // Zettel mit den Werten (html: Text mit HTML der Karte, sonst { text }); behaelter: wohin (auch die Wurzel selbst)
+  zeigen(inhaltWert, ereignis, el, behaelter) {
+    this.zettelZu(false);
+    const pfad = ereignis && ereignis.composedPath ? ereignis.composedPath() : [];
+    // Kind ohne eigenes Schatten-DOM (dort würde der Zettel nicht gezeigt), sonst die Wurzel selbst
+    const ohne = (x) => x && x.nodeType === 1 && !x.shadowRoot && !/^(style|link|script|template)$/.test(x.localName);
+    behaelter = behaelter
+      || pfad.find((x) => x && x.localName === "ha-card" && this.wurzel.contains(x))
+      || (el && el.closest && el.closest("ha-card"))
+      || this.wurzel.querySelector("ha-card")
+      || [...this.wurzel.children].find(ohne)
+      || this.wurzel;
+    const mass = behaelter.host || behaelter; // an der Wurzel selbst: an der Karte messen
+    const z = document.createElement("div");
+    z.className = "pebs-mk-zettel";
+    z.setAttribute("role", "dialog");
+    z.setAttribute("aria-label", "Werte");
+    z.innerHTML = '<div class="pebs-mk-inhalt"></div><div class="pebs-mk-leiste">'
+      + '<button type="button" class="pebs-mk-kopieren">Kopieren</button>'
+      + '<button type="button" class="pebs-mk-zu" title="Schließen" aria-label="Schließen">✕</button></div>';
+    const inhalt = z.firstElementChild;
+    if (typeof inhaltWert === "string") inhalt.innerHTML = inhaltWert;
+    else {
+      inhalt.textContent = (inhaltWert && inhaltWert.text) || "";
+      inhalt.classList.add("pebs-mk-text");
+    }
+    z.querySelector(".pebs-mk-kopieren").addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const k = ev.currentTarget;
+      const ok = await PebsMarkieren.kopieren(inhalt.innerText.trim());
+      k.textContent = ok ? "✓ Kopiert" : "✗ Nicht kopiert";
+      clearTimeout(k._uhr);
+      k._uhr = setTimeout(() => { k.textContent = "Kopieren"; }, 1800);
+    });
+    z.querySelector(".pebs-mk-zu").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.zettelZu();
+    });
+    if (getComputedStyle(mass).position === "static") mass.style.position = "relative";
+    behaelter.appendChild(z);
+    this.zettelEl = z;
+    PebsMarkieren.offen.add(this);
+    if (this.tippsBlatt) this.tippsBlatt.disabled = false;
+    this._legen(z, mass, ereignis, el);
+  }
+
+  _legen(z, b, e, el) {
+    const er = el && el.getBoundingClientRect ? el.getBoundingClientRect() : b.getBoundingClientRect();
+    const x = e && e.clientX ? e.clientX : er.left + er.width / 2;
+    const y = e && e.clientY ? e.clientY : er.top + er.height / 2;
+    const br = b.getBoundingClientRect();
+    const ox = br.left + b.clientLeft;
+    const oy = br.top + b.clientTop;
+    const zb = z.offsetWidth;
+    const zh = z.offsetHeight;
+    const bb = b.clientWidth;
+    const bh = b.clientHeight;
+    const links = Math.max(4, Math.min(x - ox - zb / 2, bb - zb - 4));
+    let oben = y - oy + 16;
+    if (oben + zh > bh - 4 && y - oy - zh - 16 >= 4) oben = y - oy - zh - 16;
+    const st = getComputedStyle(b);
+    const schneidet = st.overflowX !== "visible" || st.overflowY !== "visible";
+    if (schneidet && (oben + zh > bh - 2 || oben < 2 || zb > bb - 8)) {
+      // Karte zu klein und schneidet ab: über allem am Bildschirm festmachen
+      z.style.position = "fixed";
+      const fl = Math.max(4, Math.min(x - zb / 2, window.innerWidth - zb - 4));
+      const fo = y + 16 + zh > window.innerHeight - 4 ? Math.max(4, y - zh - 16) : y + 16;
+      z.style.left = `${fl}px`;
+      z.style.top = `${fo}px`;
+      const ist = z.getBoundingClientRect(); // ein Vorfahr mit transform verschiebt „fixed“ – ausgleichen
+      z.style.left = `${2 * fl - ist.left}px`;
+      z.style.top = `${2 * fo - ist.top}px`;
+      return;
+    }
+    z.style.left = `${links}px`;
+    z.style.top = `${oben}px`;
+  }
+
+  zettelZu(nachholen = true) {
+    if (this.zettelEl) this.zettelEl.remove();
+    this.zettelEl = null;
+    PebsMarkieren.offen.delete(this);
+    if (this.tippsBlatt) this.tippsBlatt.disabled = true;
+    if (nachholen) PebsMarkieren.spaeter();
+  }
+
+  static async kopieren(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (e) {
+      /* weiter mit dem alten Weg */
+    }
+    const feld = document.createElement("textarea");
+    feld.value = text;
+    feld.setAttribute("readonly", "");
+    feld.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;";
+    document.body.appendChild(feld);
+    feld.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (e) {
+      ok = false;
+    }
+    feld.remove();
+    return ok;
+  }
+
+  static spaeter(ms = 150) {
+    clearTimeout(PebsMarkieren.uhr);
+    PebsMarkieren.uhr = setTimeout(() => [...PebsMarkieren.wartende].forEach((m) => m.nachholen()), ms);
+  }
+
+  static global() {
+    if (PebsMarkieren.bereit || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    PebsMarkieren.bereit = true;
+    document.addEventListener("selectionchange", () => PebsMarkieren.spaeter());
+    window.addEventListener("pointerdown", (e) => {
+      PebsMarkieren.unten = true;
+      const pfad = e.composedPath();
+      [...PebsMarkieren.offen].forEach((m) => {
+        if (!pfad.includes(m.zettelEl)) m.zettelZu();
+      });
+      // Tipp außerhalb einer wartenden Karte beendet deren Markierung – wo nichts markierbar ist, hebt der Browser
+      // sie sonst nicht auf und die Karte bliebe angehalten
+      if (!e.button) {
+        [...PebsMarkieren.wartende].forEach((m) => {
+          if (!pfad.includes(m.wurzel.host) && m.markiert()) {
+            try {
+              document.getSelection().removeAllRanges();
+            } catch (e2) {
+              /* nichts */
+            }
+          }
+        });
+      }
+    }, true);
+    const hoch = () => {
+      PebsMarkieren.unten = false;
+      PebsMarkieren.spaeter(300);
+    };
+    window.addEventListener("pointerup", hoch, true);
+    window.addEventListener("pointercancel", hoch, true);
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") [...PebsMarkieren.offen].forEach((m) => m.zettelZu());
+    }, true);
+  }
+}
+PebsMarkieren.wartende = new Set();
+PebsMarkieren.offen = new Set();
+PebsMarkieren.unten = false;
+PebsMarkieren.LEER = { halten: () => false, zeigen() {}, zettelZu() {}, markiert: () => false };
+PebsMarkieren.STEUERUNG = "button, a[href], input, select, textarea, label, option, [role=tab], [role=link], [role=menuitem], "
+  + "[role=option], [role=checkbox], [role=switch], [role=slider], [contenteditable]:not([contenteditable=false]), ha-icon-button, "
+  + "ha-button, mwc-button, ha-switch, ha-checkbox, ha-radio, ha-select, ha-textfield, ha-slider, ha-formfield";
+PebsMarkieren.AKTION = `${PebsMarkieren.STEUERUNG}, summary, [role=button], [data-aktion], [data-action], [data-a], [data-tab], [data-pick], [onclick]`;
+PebsMarkieren.NICHT_MARKIERBAR = "button, label, select, option, [role=tab], [role=switch], [role=checkbox], [draggable=true], "
+  + "ha-icon, ha-svg-icon, ha-state-icon, ha-icon-button, ha-button, mwc-button, ha-switch, ha-checkbox, ha-radio, ha-slider, ha-select";
+// ------------------------------------------------------------------ Ende „Markieren und kopieren“
+
+// ------------------------------------------------------------------ ✕ zum Leeren (gleich in allen peBs-Karten)
+// Jedes Eingabe- und Suchfeld (Text, Zahl, Suche, E-Mail, Telefon, Passwort, mehrzeilig) zeigt rechts ein ✕, sobald etwas
+// drinsteht: in Suchfeldern immer, in den anderen Feldern, solange man darin schreibt (am Rechner auch beim Darüberfahren).
+// Ein Tipp aufs ✕ leert das Feld und meldet das der Karte wie getippt: „input“ sofort, „change“ beim Verlassen des Felds –
+// oder sofort, wenn das Feld nicht ausgewählt war. Ein Suchfeld, das nicht ausgewählt war, wird dabei nicht ausgewählt
+// (am Handy geht keine Tastatur auf). Strg+Z direkt danach holt den Text zurück. Am Aufbau der Karte ändert sich nichts:
+// Das ✕ ist ein Hintergrundbild im Feld, ein Tipp in seinen Bereich wird abgefangen. Ohne ✕ bleiben Datum und Uhrzeit,
+// schreibgeschützte Felder und Felder mit data-pebs-x="aus" (z. B. mit eigenem Knopf zum Leeren).
+// Einbinden: PebsLeeren.anbinden(shadowRoot) – auch für Fenster mit eigener Wurzel; mehrfaches Anbinden schadet nicht.
+class PebsLeeren {
+  static anbinden(wurzel) {
+    if (!wurzel) return null;
+    let l = PebsLeeren.gebunden.get(wurzel);
+    if (!l) {
+      l = new PebsLeeren(wurzel);
+      PebsLeeren.gebunden.set(wurzel, l);
+    }
+    return l;
+  }
+
+  constructor(wurzel) {
+    this.wurzel = wurzel;
+    this.treffer = null;
+    this.ueber = null;
+    try {
+      const blatt = new CSSStyleSheet();
+      blatt.replaceSync(PebsLeeren.stil());
+      wurzel.adoptedStyleSheets = [...(wurzel.adoptedStyleSheets || []), blatt];
+    } catch (e) {
+      return; // ältere Browser oder Tests ohne echtes DOM: ohne ✕
+    }
+    if (typeof wurzel.addEventListener !== "function") return;
+    this.markieren(wurzel);
+    if (typeof MutationObserver !== "undefined") {
+      new MutationObserver((liste) => {
+        for (const m of liste) for (const n of m.addedNodes) if (n.nodeType === 1) this.markieren(n);
+      }).observe(wurzel, { childList: true, subtree: true });
+    }
+    const an = (art, f) => wurzel.addEventListener(art, f, true);
+    an("pointerdown", (e) => this.runter(e));
+    an("mousedown", (e) => {
+      if (this.treffer && this.treffer.el === e.target) e.preventDefault(); // Fokus und Einfügemarke bleiben, wo sie sind
+    });
+    an("click", (e) => this.klick(e));
+    an("pointerover", (e) => {
+      if (e.pointerType === "mouse") this.breite(e.target);
+    });
+    an("pointermove", (e) => this.zeiger(e));
+    an("pointerout", (e) => {
+      if (e.target === this.ueber) this.zeiger(null);
+    });
+    an("focusin", (e) => this.breite(e.target));
+    an("focusout", (e) => this.verlassen(e.target));
+    an("input", (e) => {
+      if (e.isTrusted && e.target) delete e.target._pebsLeerAlt; // danach selbst getippt: Strg+Z wie gewohnt
+      if (e.target && e.target.localName === "textarea") this.breite(e.target); // Rollbalken kann dazukommen
+    });
+    an("change", (e) => {
+      if (e.target) delete e.target._pebsLeerOffen;
+    });
+    an("keydown", (e) => this.taste(e));
+  }
+
+  static feld(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.localName === "textarea") return true;
+    return el.localName === "input" && PebsLeeren.TYPEN.includes(el.type);
+  }
+
+  static suche(el) {
+    if (el.type === "search" || el.getAttribute("role") === "searchbox") return true;
+    const d = el.dataset ? Object.values(el.dataset) : [];
+    const text = [el.name, el.getAttribute("class"), el.getAttribute("aria-label"), el.getAttribute("placeholder"), ...d].join(" ");
+    return /such|search|filter/i.test(text);
+  }
+
+  // Felder kennzeichnen; ohne Platzhalter bekommen sie einen leeren, damit :placeholder-shown „leer“ anzeigt
+  markieren(knoten) {
+    const liste = PebsLeeren.feld(knoten) ? [knoten] : knoten.querySelectorAll ? knoten.querySelectorAll("input, textarea") : [];
+    for (const el of liste) {
+      if (!PebsLeeren.feld(el) || el.hasAttribute("data-pebs-x")) continue;
+      const suche = PebsLeeren.suche(el);
+      el.setAttribute("data-pebs-x", suche ? "suche" : "");
+      if (!(el.getAttribute("placeholder") || "").trim()) el.setAttribute("placeholder", " ");
+      if (suche && el.isConnected) this.breite(el);
+    }
+  }
+
+  aktiv(el) {
+    const a = el && el.getAttribute("data-pebs-x");
+    return a !== null && a !== undefined && a !== "aus";
+  }
+
+  // Schmale Felder bekommen ein kleineres ✕; in mehrzeiligen Feldern rückt es links neben den Rollbalken
+  breite(el) {
+    if (!PebsLeeren.feld(el) || !this.aktiv(el)) return;
+    if (el.localName === "textarea") {
+      const st = getComputedStyle(el);
+      const rb = el.offsetWidth - el.clientWidth - (parseFloat(st.borderLeftWidth) || 0) - (parseFloat(st.borderRightWidth) || 0);
+      const neu = rb > 0 ? `${rb}px` : "";
+      if (el.style.getPropertyValue("--pebs-x-rb") !== neu) {
+        if (neu) el.style.setProperty("--pebs-x-rb", neu);
+        else el.style.removeProperty("--pebs-x-rb");
+      }
+      return;
+    }
+    const w = el.offsetWidth;
+    if (w) el.toggleAttribute("data-pebs-x-eng", w < 110);
+  }
+
+  leer(el) {
+    try {
+      return el.matches(":placeholder-shown");
+    } catch (e) {
+      return !el.value;
+    }
+  }
+
+  // Ist das ✕ gerade zu sehen?
+  sichtbar(el, e) {
+    if (!this.aktiv(el) || el.readOnly || el.disabled || this.leer(el)) return false;
+    if (el.getAttribute("data-pebs-x") === "suche" || this.wurzel.activeElement === el) return true;
+    if (!e || e.pointerType !== "mouse") return false;
+    try {
+      return matchMedia("(any-hover: hover)").matches;
+    } catch (x) {
+      return true;
+    }
+  }
+
+  // Liegt der Zeiger auf dem ✕? Rechts im Feld, bei mehrzeiligen Feldern oben rechts
+  imX(el, e) {
+    const r = el.getBoundingClientRect();
+    if (!r.width) return false;
+    const st = getComputedStyle(el);
+    const rechts = el.localName === "textarea" // mehrzeilig: links vom Rollbalken
+      ? r.left + (parseFloat(st.borderLeftWidth) || 0) + el.clientWidth
+      : r.right - (parseFloat(st.borderRightWidth) || 0);
+    const breite = el.hasAttribute("data-pebs-x-eng") ? 26 : 34;
+    if (e.clientX < rechts - breite || e.clientX > rechts + 1) return false;
+    if (el.localName === "textarea") return e.clientY <= r.top + (parseFloat(st.borderTopWidth) || 0) + 34;
+    return true;
+  }
+
+  runter(e) {
+    this.treffer = null;
+    const el = e.target;
+    if (e.button || !PebsLeeren.feld(el) || !this.sichtbar(el, e) || !this.imX(el, e)) return;
+    this.treffer = { el, fokus: this.wurzel.activeElement === el, zeit: Date.now() };
+  }
+
+  klick(e) {
+    const t = this.treffer;
+    this.treffer = null;
+    if (!t || t.el !== e.target || e.button || Date.now() - t.zeit > 2500 || !this.imX(t.el, e)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    this.leeren(t.el, t.fokus);
+  }
+
+  leeren(el, fokus) {
+    el._pebsLeerAlt = el.value;
+    el.value = "";
+    this.melden(el, fokus);
+    if (fokus && !el.isConnected) this.wiederfinden(el); // die Karte hat das Feld neu gezeichnet: dort weiterschreiben
+  }
+
+  // input sofort; change beim Verlassen des Felds wie beim Tippen – oder sofort, wenn es nicht ausgewählt ist
+  melden(el, fokus) {
+    let ereignis;
+    try {
+      ereignis = new InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward" });
+    } catch (x) {
+      ereignis = new Event("input", { bubbles: true, composed: true });
+    }
+    el.dispatchEvent(ereignis);
+    if (fokus && el.isConnected && this.wurzel.activeElement === el) el._pebsLeerOffen = true;
+    else el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  verlassen(el) {
+    if (!el || !el._pebsLeerOffen) return;
+    delete el._pebsLeerOffen;
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  wiederfinden(alt) {
+    const merkmal = (el) => [el.localName, el.type, el.name, el.getAttribute("class"),
+      ...[...el.attributes].filter((a) => a.name.startsWith("data-") && !a.name.startsWith("data-pebs-x")).map((a) => `${a.name}=${a.value}`)].join("|");
+    const m = merkmal(alt);
+    const gleich = [...this.wurzel.querySelectorAll("input, textarea")].filter((el) => merkmal(el) === m);
+    if (gleich.length === 1) {
+      try {
+        gleich[0].focus({ preventScroll: true });
+      } catch (x) {
+        /* nichts */
+      }
+    }
+  }
+
+  // Strg+Z gleich nach dem Leeren holt den Text zurück
+  taste(e) {
+    const el = e.target;
+    if (!el || el._pebsLeerAlt === undefined || el.value !== "") return;
+    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || String(e.key).toLowerCase() !== "z") return;
+    e.preventDefault();
+    const alt = el._pebsLeerAlt;
+    delete el._pebsLeerAlt;
+    el.value = alt;
+    const offen = el._pebsLeerOffen;
+    delete el._pebsLeerOffen;
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    if (!offen) el.dispatchEvent(new Event("change", { bubbles: true })); // war das Leeren schon gemeldet, auch das Zurückholen
+  }
+
+  // Maus über dem ✕: Hand als Zeiger, ✕ dunkler
+  zeiger(e) {
+    const el = e && e.pointerType === "mouse" && PebsLeeren.feld(e.target) && this.sichtbar(e.target, e) && this.imX(e.target, e)
+      ? e.target : null;
+    if (el === this.ueber) return;
+    if (this.ueber) this.ueber.removeAttribute("data-pebs-x-ueber");
+    this.ueber = el;
+    if (el) el.setAttribute("data-pebs-x-ueber", "");
+  }
+
+  static stil() {
+    const bild = (deckung) => `url("data:image/svg+xml,${encodeURIComponent(
+      `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='10' fill='#7a7a7a' fill-opacity='${deckung}'/>`
+      + "<path d='M8.2 8.2l7.6 7.6M15.8 8.2l-7.6 7.6' stroke='#fff' stroke-width='2.2' stroke-linecap='round'/></svg>")}")`;
+    const v = '[data-pebs-x]:not([data-pebs-x="aus"]):not(:placeholder-shown):read-write';
+    const zu = (z) => [`${v}:is(:focus, [data-pebs-x="suche"])${z}`];
+    const ueber = (z) => [`${v}:hover${z}`];
+    const regel = (sel, inhalt) => `${sel.join(", ")} { ${inhalt} }`;
+    const an = `padding-right:30px !important; background-image:${bild(0.6)} !important; background-repeat:no-repeat !important;
+      background-size:18px 18px !important; background-position:right 7px center !important; background-origin:padding-box !important;`;
+    const eng = "padding-right:24px !important; background-size:15px 15px !important; background-position:right 5px center !important;";
+    const oben = "background-position:right calc(7px + var(--pebs-x-rb, 0px)) top 7px !important;";
+    const ohneDreher = "-webkit-appearance:none; appearance:none; margin:0;";
+    return `
+      ${regel(zu(""), an)}
+      ${regel(zu("[data-pebs-x-eng]"), eng)}
+      ${regel(zu("").map((s) => `textarea${s}`), oben)}
+      ${regel(zu("[data-pebs-x-eng]").map((s) => `input[type="number"]${s}::-webkit-inner-spin-button`), ohneDreher)}
+      @media (any-hover: hover) {
+        ${regel(ueber(""), an)}
+        ${regel(ueber("[data-pebs-x-eng]"), eng)}
+        ${regel(ueber("").map((s) => `textarea${s}`), oben)}
+        ${regel(ueber("[data-pebs-x-eng]").map((s) => `input[type="number"]${s}::-webkit-inner-spin-button`), ohneDreher)}
+        ${v}[data-pebs-x-ueber] { cursor:pointer !important; background-image:${bild(0.9)} !important; }
+      }
+      textarea[data-pebs-x]:not([data-pebs-x="aus"]):read-write { padding-right:30px !important; }
+      input[type="search"][data-pebs-x]:not([data-pebs-x="aus"])::-webkit-search-cancel-button { -webkit-appearance:none; appearance:none; display:none; }
+    `;
+  }
+}
+PebsLeeren.TYPEN = ["text", "search", "number", "email", "url", "tel", "password"];
+PebsLeeren.gebunden = new WeakMap();
+// ------------------------------------------------------------------ Ende „✕ zum Leeren“
+
+// ------------------------------------------------------------------ Weitergeben (gleich in allen peBs-Karten)
+// Unter jeder Einschätzung und jedem Eintrag – Befunden, Hinweisen, Empfehlungen, Fristen, Buchungen, Antworten von
+// Claude … – stehen vier Knöpfe: „Kopieren“ legt Titel und Text in die Zwischenablage (auch ohne HTTPS). „Teilen“ schickt
+// sie an eine App: in der Android-App von Home Assistant über die Android-Auswahl „Teilen mit …“ (ein intent:-Link, den
+// die App an Android weiterreicht), im Browser mit HTTPS über die Teilen-Funktion des Systems, sonst wird kopiert.
+// „Als Aufgabe“ öffnet das Formular „Neue Aufgabe“ von peBs Familienaufgaben vorausgefüllt über der Seite (ohne
+// Familienaufgaben fehlt der Knopf). „Claude fragen“ schickt eine Frage samt Text des Eintrags an den peBs Assistenten
+// (Dienst frage); dieselbe Claude-Aufgabe, die dort die Dokumente auswertet, beantwortet sie. Frage, Stand und Antwort
+// stehen danach unter dem Eintrag (Websocket pebs_assistent/fragen) – die Antwort wieder mit Kopieren, Teilen, Als
+// Aufgabe. Angelegte Aufgaben merkt sich peBs Familienaufgaben (ab 1.13.0, Feld „verweis“ = Schlüssel des Eintrags,
+// Dienst verweise): Unter dem Eintrag steht dann auf jedem Gerät „Als Aufgabe angelegt: …“ mit Link, erledigte mit
+// „erledigt“, gelöschte nicht mehr (bei älteren Fassungen nur auf dem Gerät, das sie angelegt hat).
+// Karte: PebsWeitergeben.knoepfe(this, { id, titel, text, quelle, tags, aufgabe, notiz, kopieren, betreff, frist,
+// geplant, fragen, dom }[, { klasse, kompakt }]) gibt die Leiste als HTML zurück – id = fester Schlüssel des Eintrags
+// (sonst der Titel), quelle = Name der Integration, aufgabe = Titel der Aufgabe (sonst titel), notiz = Notiz der Aufgabe
+// (sonst Titel, Text und Herkunft), kopieren = nur dieser Text beim Kopieren, frist bzw. geplant = Frist bzw. Termin der
+// Aufgabe (JJJJ-MM-TT; vergangene Daten bleiben leer), fragen: false = ohne „Claude fragen“ (z. B. wo die Karte eigene
+// Rückfragen hat), dom: true bzw. ein CSS-Selektor = den Text erst beim Tippen aus dem umgebenden Bereich lesen (was
+// dort zu sehen ist, ohne Knöpfe und Eingabefelder) – für Abschnitte, deren Text sich schwer zusammensetzen lässt.
+// Klicks und Eingaben fängt der Baustein selbst an this.shadowRoot ab, in der Erfassungsphase – so klappt ein
+// umgebender Klick-Bereich nichts auf oder zu. PebsWeitergeben.text(...teile) setzt Zeilen ohne leere Teile zusammen.
+class PebsWeitergeben {
+  static knoepfe(karte, e, opt = {}) {
+    if (!karte || !e || !(e.titel || e.text)) return "";
+    const k = PebsWeitergeben.schluessel(e);
+    PebsWeitergeben.ablegen(karte, k, e);
+    PebsWeitergeben.binden(karte);
+    if (!PebsWeitergeben.karten) PebsWeitergeben.karten = new Set();
+    PebsWeitergeben.karten.add(karte);
+    PebsWeitergeben.verweiseLaden(karte);
+    const esc = PebsWeitergeben.esc;
+    const knopf = (art, icon, text, hinweis) => `<button type="button" class="pebs-wg-knopf" data-pebs-wg="${art}" data-pebs-wg-k="${k}" title="${esc(hinweis)}"><ha-icon icon="${icon}"></ha-icon><span>${text}</span></button>`;
+    const fragen = PebsWeitergeben.fragenDa(karte, e);
+    if (fragen) PebsWeitergeben.fragenLaden(karte, e.quelle);
+    const klassen = ["pebs-wg", opt.klasse || "", opt.kompakt ? "pebs-wg-kompakt" : ""].filter(Boolean).join(" ");
+    return `<div class="${esc(klassen)}" data-pebs-wg-leiste="${k}">`
+      + knopf("kopieren", "mdi:content-copy", "Kopieren", "Text in die Zwischenablage kopieren")
+      + knopf("teilen", "mdi:share-variant", "Teilen", "An eine App senden, z. B. WhatsApp oder E-Mail")
+      + (PebsWeitergeben.aufgabenDa(karte) ? knopf("aufgabe", "mdi:clipboard-plus-outline", "Als Aufgabe", "Als Aufgabe in peBs Familienaufgaben anlegen – das Formular öffnet sich vorausgefüllt") : "")
+      + (fragen ? knopf("fragen", "mdi:chat-question-outline", "Claude fragen", "Frage zu diesem Eintrag an Claude – die Antwort erscheint hier") : "")
+      + `<div class="pebs-wg-unten" data-pebs-wg-unten="${k}">${PebsWeitergeben.untenHtml(karte, k, e)}</div></div>`;
+  }
+
+  // Zeilen zusammensetzen: leere Teile fallen weg, Listen werden aufgelöst
+  static text(...teile) {
+    return teile.flat(3).map((t) => (t === null || t === undefined || t === false ? "" : String(t).trim())).filter(Boolean).join("\n");
+  }
+
+  static schluessel(e) {
+    const s = `${e.quelle || ""}|${e.id || e.titel || e.text || ""}`;
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return `w${h.toString(36)}`;
+  }
+
+  static ablegen(karte, k, e) {
+    if (!karte.__pebsWg) karte.__pebsWg = new Map();
+    const m = karte.__pebsWg;
+    m.delete(k);
+    m.set(k, e);
+    if (m.size > 800) [...m.keys()].slice(0, 400).forEach((alt) => m.delete(alt));
+  }
+
+  static binden(karte) {
+    const w = karte.shadowRoot;
+    if (!w || typeof w.addEventListener !== "function") return;
+    if (!w.__pebsWgBlatt) {
+      try {
+        w.__pebsWgBlatt = new CSSStyleSheet();
+        w.__pebsWgBlatt.replaceSync(PebsWeitergeben.STIL);
+      } catch (x) {
+        w.__pebsWgBlatt = "ohne"; // ältere Browser: ohne eigenen Stil
+      }
+    }
+    // Setzt eine Karte ihre Stile später neu, den eigenen wieder dazunehmen
+    if (w.__pebsWgBlatt !== "ohne" && Array.isArray(w.adoptedStyleSheets) && !w.adoptedStyleSheets.includes(w.__pebsWgBlatt)) {
+      try {
+        w.adoptedStyleSheets = [...w.adoptedStyleSheets, w.__pebsWgBlatt];
+      } catch (x) {
+        /* ohne eigenen Stil */
+      }
+    }
+    if (w.__pebsWgAn) return;
+    w.__pebsWgAn = true;
+    w.addEventListener("click", (ev) => {
+      const el = ev.target && ev.target.closest ? ev.target.closest("[data-pebs-wg]") : null;
+      if (el) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        PebsWeitergeben.klick(karte, el);
+      } else if (ev.target && ev.target.closest && ev.target.closest(".pebs-wg-form")) {
+        ev.stopPropagation(); // Tipp ins Frage-Feld: nichts auf- oder zuklappen
+      }
+    }, true);
+    // Eingaben im Frage-Feld merken (übersteht das Neuzeichnen der Karte) und nicht an die Karte weitergeben
+    const eingabe = (ev) => {
+      const el = ev.target;
+      if (!el || !el.dataset || !el.dataset.pebsWgFeld) return;
+      ev.stopPropagation();
+      const f = karte.__pebsWgFrage;
+      if (f) f[el.dataset.pebsWgFeld] = el.value;
+      PebsWeitergeben.schreibmarke(karte, el);
+    };
+    w.addEventListener("input", eingabe, true);
+    w.addEventListener("change", eingabe, true);
+    w.addEventListener("keydown", (ev) => {
+      if (ev.target && ev.target.dataset && ev.target.dataset.pebsWgFeld) ev.stopPropagation();
+    }, true);
+    ["focusin", "keyup", "pointerup"].forEach((art) => w.addEventListener(art, (ev) => PebsWeitergeben.schreibmarke(karte, ev.target), true));
+    // Verlässt man das Frage-Feld selbst (es ist danach noch da), bleibt es beim Neuzeichnen unausgewählt
+    w.addEventListener("focusout", (ev) => {
+      const el = ev.target;
+      if (!el || !el.dataset || el.dataset.pebsWgFeld !== "text") return;
+      setTimeout(() => {
+        const f = karte.__pebsWgFrage;
+        if (f && el.isConnected && w.activeElement !== el) f.tippt = 0;
+      }, 0);
+    }, true);
+    // Zeichnet die Karte neu, während im Frage-Feld getippt wird: Feld wieder auswählen, Schreibmarke an dieselbe Stelle
+    if (!w.__pebsWgBeobachter && typeof MutationObserver === "function") {
+      w.__pebsWgBeobachter = new MutationObserver(() => {
+        const f = karte.__pebsWgFrage;
+        if (!f || !f.tippt || Date.now() - f.tippt > 300000) return;
+        const feld = w.querySelector(`[data-pebs-wg-unten="${f.k}"] textarea`);
+        if (!feld || w.activeElement === feld || (w.activeElement && w.activeElement !== feld)) return;
+        const pos = Math.min(typeof f.pos === "number" ? f.pos : feld.value.length, feld.value.length);
+        try {
+          feld.focus({ preventScroll: true }); // löst „focusin“ aus und würde die Stelle überschreiben – daher vorher gemerkt
+          feld.setSelectionRange(pos, pos);
+          f.pos = pos;
+        } catch (x) {
+          /* Feld nicht auswählbar */
+        }
+      });
+      w.__pebsWgBeobachter.observe(w, { childList: true, subtree: true });
+    }
+  }
+
+  // Merkt, dass im Frage-Feld getippt wird, und wo die Schreibmarke steht
+  static schreibmarke(karte, el) {
+    if (!el || !el.dataset || el.dataset.pebsWgFeld !== "text") return;
+    const f = karte.__pebsWgFrage;
+    if (!f) return;
+    f.tippt = Date.now();
+    if (typeof el.selectionStart === "number") f.pos = el.selectionStart;
+  }
+
+  static async klick(karte, el) {
+    const art = el.dataset.pebsWg;
+    if (art === "oeffnen") {
+      PebsWeitergeben.navigieren(el.getAttribute("href"));
+      return;
+    }
+    if (el.disabled) return;
+    const k = el.dataset.pebsWgK;
+    const e = karte.__pebsWg && karte.__pebsWg.get(k);
+    if (art === "frage-weg") {
+      await PebsWeitergeben.frageWeg(karte, el);
+      return;
+    }
+    if (!e) return;
+    if (e.dom) {
+      e.text = PebsWeitergeben.bereichText(el, e);
+      if (e.text.startsWith(`${e.titel}\n`)) e.text = e.text.slice(e.titel.length + 1);
+    }
+    if (art === "kopieren") {
+      const ok = await PebsWeitergeben.kopieren(PebsWeitergeben.kopierText(e));
+      PebsWeitergeben.meldung(karte, el, ok ? "Kopiert" : "Kopieren ging nicht", ok);
+    } else if (art === "teilen") {
+      await PebsWeitergeben.teilen(karte, el, e);
+    } else if (art === "aufgabe") {
+      await PebsWeitergeben.alsAufgabe(karte, el, e, k);
+    } else if (art === "fragen") {
+      PebsWeitergeben.fragenFormular(karte, k);
+    } else if (art === "fragen-zu") {
+      karte.__pebsWgFrage = null;
+      PebsWeitergeben.aktualisieren(karte, k);
+    } else if (art === "senden") {
+      await PebsWeitergeben.fragenSenden(karte, el, e, k);
+    }
+  }
+
+  // Sichtbarer Text des Bereichs um die Leiste (ohne Knöpfe, Felder, Symbole und Erklärungen)
+  static bereichText(el, e) {
+    const leiste = el && el.closest ? el.closest("[data-pebs-wg-leiste]") : null;
+    if (!leiste) return e.text || "";
+    const wurzel = (typeof e.dom === "string" && leiste.closest(e.dom)) || leiste.parentElement;
+    return PebsWeitergeben.domText(wurzel);
+  }
+
+  static domText(wurzel) {
+    if (!wurzel) return "";
+    const BLOCK = /^(DIV|P|LI|TR|H[1-6]|SECTION|TABLE|THEAD|TBODY|UL|OL|DL|DT|DD|DETAILS|SUMMARY|FIGURE|ARTICLE|HEADER|FOOTER|BLOCKQUOTE|PRE|HA-CARD)$/;
+    const WEG = /^(BUTTON|SELECT|OPTION|INPUT|TEXTAREA|SCRIPT|STYLE|SVG|HA-ICON|DATALIST|TEMPLATE|CANVAS|IMG)$/;
+    // Anzeigeart laut Stil: Ausgeblendetes fällt weg; Kästchen in der Zeile (Chips, Marken) bekommen Abstand
+    const anzeige = (n) => {
+      try {
+        return typeof getComputedStyle === "function" && n.isConnected ? getComputedStyle(n).display || "" : "";
+      } catch (_) {
+        return "";
+      }
+    };
+    let aus = "";
+    const gehe = (n) => {
+      if (n.nodeType === 3) {
+        aus += n.nodeValue.replace(/\s+/g, " ");
+        return;
+      }
+      if (n.nodeType !== 1) return;
+      const t = String(n.tagName).toUpperCase();
+      const kl = n.classList;
+      if (WEG.test(t) || (kl && (kl.contains("pebs-wg") || kl.contains("pebs-hilfe") || kl.contains("pebs-mk-zettel")))) return;
+      if (t === "BR") {
+        aus += "\n";
+        return;
+      }
+      const d = n === wurzel ? "" : anzeige(n);
+      if (d === "none") return;
+      const block = BLOCK.test(t);
+      const kaestchen = !block && d !== "" && d !== "inline" && d !== "contents" && !/^table-/.test(d);
+      if (block) aus += "\n";
+      else if (kaestchen) aus += " ";
+      if (t === "DETAILS" && !n.open) {
+        const kopf = [...n.children].find((c) => String(c.tagName).toUpperCase() === "SUMMARY");
+        if (kopf) gehe(kopf);
+        aus += "\n";
+        return;
+      }
+      n.childNodes.forEach(gehe);
+      if (t === "TH") aus += ": ";
+      else if (t === "TD") aus += "  ";
+      if (block) aus += "\n";
+      else if (kaestchen) aus += " ";
+    };
+    gehe(wurzel);
+    return aus.split("\n").map((z) => z.replace(/[ \t]+/g, " ").trim()).filter(Boolean).join("\n");
+  }
+
+  static kopierText(e) {
+    if (e.kopieren !== undefined && e.kopieren !== null) return String(e.kopieren);
+    return [e.titel, e.text].map((x) => String(x || "").trim()).filter(Boolean).join("\n\n");
+  }
+
+  static teilText(e) {
+    const teile = [e.titel, e.text].map((x) => String(x || "").trim()).filter(Boolean);
+    if (e.quelle) teile.push(`– aus ${e.quelle} (Home Assistant)`);
+    return teile.join("\n\n");
+  }
+
+  static kuerzen(t, n) {
+    const x = String(t || "").trim();
+    return x.length <= n ? x : `${x.slice(0, n - 1).trimEnd()}…`;
+  }
+
+  // Zwischenablage – ohne HTTPS (lokale Adresse, VPN) gibt es navigator.clipboard nicht, dann über ein Textfeld
+  static async kopieren(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (x) {
+      /* weiter mit dem alten Weg */
+    }
+    const feld = document.createElement("textarea");
+    feld.value = text;
+    feld.setAttribute("readonly", "");
+    feld.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;";
+    document.body.appendChild(feld);
+    feld.select();
+    try {
+      feld.setSelectionRange(0, text.length);
+    } catch (x) {
+      /* nicht überall nötig */
+    }
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (x) {
+      ok = false;
+    }
+    feld.remove();
+    return ok;
+  }
+
+  // Android-App von Home Assistant (WebView mit der Schnittstelle „externalApp“)
+  static androidApp() {
+    const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+    return !!window.externalApp || (/Android/i.test(ua) && /Home ?Assistant\//i.test(ua));
+  }
+
+  // Die WebView der Android-App kennt navigator.share nicht – dort öffnet ein intent:-Link die Auswahl „Teilen mit …“
+  static async teilen(karte, el, e) {
+    const titel = e.betreff || e.titel || "";
+    const text = PebsWeitergeben.teilText(e);
+    if (PebsWeitergeben.androidApp()) {
+      const k = encodeURIComponent;
+      window.location.href = `intent:#Intent;action=android.intent.action.SEND;type=text/plain;S.android.intent.extra.SUBJECT=${k(titel)};S.android.intent.extra.TEXT=${k(text)};end`;
+      return;
+    }
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: titel, text });
+        return;
+      } catch (err) {
+        if (err && err.name === "AbortError") return; // Auswahl geschlossen
+      }
+    }
+    const ok = await PebsWeitergeben.kopieren(text);
+    PebsWeitergeben.meldung(karte, el, ok ? "Kopiert – in der App einfügen" : "Teilen geht hier nicht", ok);
+  }
+
+  static aufgabenDa(karte) {
+    const h = karte && karte._hass;
+    return !!((h && h.services && h.services.familienaufgaben)
+      || (typeof customElements !== "undefined" && customElements.get(PebsWeitergeben.FA_KARTE)));
+  }
+
+  // Sprunglink zur Aufgabe auf der Seite mit der Karte von peBs Familienaufgaben (Option „Link“ der Integration)
+  static faLink(hass, id) {
+    const st = (hass && hass.states) || {};
+    let s = st["sensor.familienaufgaben"];
+    if (!s) {
+      const n = Object.keys(st).find((x) => x.startsWith("sensor.familienaufgaben") && "in_planung" in ((st[x] && st[x].attributes) || {}));
+      s = n ? st[n] : null;
+    }
+    const basis = (s && s.attributes && s.attributes.link) || "/familienaufgaben";
+    return `${basis}${basis.includes("?") ? "&" : "?"}aufgabe=${encodeURIComponent(id)}`;
+  }
+
+  // Formular von peBs Familienaufgaben vorausgefüllt über dieser Seite (ab Familienaufgaben 1.10.0); ältere Fassungen
+  // legen nach Rückfrage direkt an. Abbrechen, Schließen oder die Zurück-Taste legen nichts an.
+  static async alsAufgabe(karte, el, e, k) {
+    const hass = karte._hass;
+    const vorlage = {
+      titel: PebsWeitergeben.kuerzen(String(e.aufgabe || e.titel || e.text || "").replace(/\s+/g, " "), 120),
+      notiz: PebsWeitergeben.kuerzen(e.notiz || PebsWeitergeben.teilText(e), 5000),
+      tags: Array.isArray(e.tags) ? e.tags : e.tags ? [e.tags] : [],
+      quelle: e.quelle || "",
+      verweis: k,
+    };
+    const tag = (x) => (/^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : "");
+    if (tag(e.frist)) vorlage.frist = tag(e.frist);
+    if (tag(e.geplant)) vorlage.geplant = tag(e.geplant);
+    const K = typeof customElements !== "undefined" ? customElements.get(PebsWeitergeben.FA_KARTE) : null;
+    let r = null;
+    el.disabled = true;
+    try {
+      if (K && typeof K.neueAufgabe === "function") {
+        r = await K.neueAufgabe(hass, vorlage); // null = abgebrochen
+      } else if (hass && hass.services && hass.services.familienaufgaben && hass.services.familienaufgaben.speichern) {
+        // eslint-disable-next-line no-alert
+        if (!confirm(`Aufgabe „${vorlage.titel}“ in peBs Familienaufgaben anlegen?`)) return;
+        const aufgabe = { titel: vorlage.titel, notiz: vorlage.notiz, tags: vorlage.tags, verweis: k };
+        if (vorlage.frist && vorlage.frist >= PebsWeitergeben.heute()) aufgabe.frist = vorlage.frist;
+        if (vorlage.geplant && vorlage.geplant >= PebsWeitergeben.heute()) aufgabe.geplant = vorlage.geplant;
+        const w = await hass.callWS({ type: "call_service", domain: "familienaufgaben", service: "speichern", service_data: { aufgabe }, return_response: true });
+        const a = (w && w.response) || {};
+        if (!a.ok || !a.aufgabe) throw new Error(a.fehler || "Speichern ging nicht.");
+        r = { id: a.aufgabe.id, titel: a.aufgabe.titel };
+        PebsWeitergeben.meldung(karte, el, "Aufgabe angelegt", true);
+      } else {
+        PebsWeitergeben.meldung(karte, el, "peBs Familienaufgaben fehlt", false);
+      }
+    } catch (err) {
+      PebsWeitergeben.meldung(karte, el, `Ging nicht: ${(err && err.message) || err}`, false);
+    } finally {
+      el.disabled = false;
+    }
+    if (r && r.id) {
+      const mitVerweis = !!(hass && hass.services && hass.services.familienaufgaben && hass.services.familienaufgaben.verweise);
+      PebsWeitergeben.merken(k, { id: r.id, titel: r.titel || vorlage.titel, link: r.link || PebsWeitergeben.faLink(hass, r.id), verweis: mitVerweis });
+      PebsWeitergeben.aktualisieren(karte, k);
+      PebsWeitergeben.verweiseLaden(karte, true);
+    }
+  }
+
+  static heute() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  // Angelegte Aufgaben aus peBs Familienaufgaben (ab 1.13.0): Verweis → { id, titel, status, link } – für alle Karten
+  // der Seite zusammen, höchstens einmal je Minute (sofort = nach dem Anlegen); ohne den Dienst bleibt es beim Gerät
+  static async verweiseLaden(karte, sofort = false) {
+    const hass = karte && karte._hass;
+    if (!hass || !hass.services || !hass.services.familienaufgaben || !hass.services.familienaufgaben.verweise) return;
+    if (typeof hass.callWS !== "function") return;
+    const s = PebsWeitergeben.server || (PebsWeitergeben.server = { zeit: 0, laeuft: null, liste: null });
+    if (s.laeuft) {
+      if (!sofort) return;
+      await s.laeuft;
+    }
+    if (!sofort && Date.now() - s.zeit < 60000) return;
+    const start = Date.now();
+    s.zeit = start;
+    s.laeuft = (async () => {
+      try {
+        const w = await hass.callWS({ type: "call_service", domain: "familienaufgaben", service: "verweise", service_data: {}, return_response: true });
+        const v = w && w.response && w.response.verweise;
+        if (v && typeof v === "object") {
+          s.liste = v;
+          s.stand = start;
+        }
+      } catch (x) {
+        /* ohne Liste: nur, was dieses Gerät sich gemerkt hat */
+      }
+    })();
+    await s.laeuft;
+    s.laeuft = null;
+    for (const kk of [...(PebsWeitergeben.karten || [])]) {
+      if (!kk.isConnected) PebsWeitergeben.karten.delete(kk);
+      else if (kk.shadowRoot && typeof kk.shadowRoot.querySelectorAll === "function") {
+        kk.shadowRoot.querySelectorAll("[data-pebs-wg-unten]").forEach((u) => PebsWeitergeben.angelegtZeigen(kk, u.dataset.pebsWgUnten));
+      }
+    }
+  }
+
+  // Aufgabe zu einem Eintrag: aus peBs Familienaufgaben (jedes Gerät), sonst was sich dieses Gerät gemerkt hat
+  static angelegt(k) {
+    const liste = PebsWeitergeben.server && PebsWeitergeben.server.liste;
+    const a = liste && liste[k];
+    if (a && a.id) return { id: a.id, titel: a.titel, link: a.link, erledigt: a.status === "erledigt" };
+    const g = PebsWeitergeben.gemerkt()[k] || null;
+    // mit Verweis angelegt, laut der Liste (geholt nach dem Anlegen) aber nicht mehr da: inzwischen gelöscht
+    if (g && (g.verweis || g.server) && liste && (PebsWeitergeben.server.stand || 0) > (g.zeit || 0)) return null;
+    return g;
+  }
+
+  static angelegtHtml(k) {
+    const a = PebsWeitergeben.angelegt(k);
+    if (!a || !a.link) return "";
+    const esc = PebsWeitergeben.esc;
+    return `<span class="pebs-wg-angelegt"><ha-icon icon="mdi:clipboard-check-outline"></ha-icon><span>Als Aufgabe angelegt: <a href="${esc(a.link)}" data-pebs-wg="oeffnen" title="In peBs Familienaufgaben öffnen">${esc(a.titel || "öffnen")}</a>${a.erledigt ? " · erledigt" : ""}</span></span>`;
+  }
+
+  // Nur den Hinweis „Als Aufgabe angelegt“ unter einer Leiste erneuern (das Frage-Feld bleibt, wie es ist)
+  static angelegtZeigen(karte, k) {
+    const w = karte.shadowRoot;
+    if (!w || typeof w.querySelectorAll !== "function") return;
+    const neu = PebsWeitergeben.angelegtHtml(k);
+    w.querySelectorAll(`[data-pebs-wg-unten="${k}"]`).forEach((u) => {
+      const alt = u.querySelector(".pebs-wg-angelegt");
+      if ((alt ? alt.outerHTML : "") === neu) return;
+      if (alt) alt.remove();
+      if (neu) u.insertAdjacentHTML("afterbegin", neu);
+    });
+  }
+
+  // Angelegte Aufgaben je Eintrag auf diesem Gerät (Browser bzw. App) – peBs Familienaufgaben gleicht den Speicher ab,
+  // daher nach 20 Sekunden neu lesen
+  static gemerkt() {
+    if (!PebsWeitergeben.liste || Date.now() - (PebsWeitergeben.listeZeit || 0) > 20000) {
+      PebsWeitergeben.listeZeit = Date.now();
+      let d = {};
+      try {
+        d = JSON.parse(window.localStorage.getItem(PebsWeitergeben.SPEICHER) || "{}") || {};
+      } catch (x) {
+        d = {};
+      }
+      PebsWeitergeben.liste = d && typeof d === "object" ? d : {};
+    }
+    return PebsWeitergeben.liste;
+  }
+
+  static merken(k, a) {
+    PebsWeitergeben.liste = null; // andere Karten haben vielleicht inzwischen etwas gemerkt
+    const d = PebsWeitergeben.gemerkt();
+    d[k] = { ...a, zeit: Date.now() };
+    const alle = Object.entries(d);
+    if (alle.length > 300) alle.sort((x, y) => (x[1].zeit || 0) - (y[1].zeit || 0)).slice(0, alle.length - 300).forEach(([n]) => delete d[n]);
+    try {
+      window.localStorage.setItem(PebsWeitergeben.SPEICHER, JSON.stringify(d));
+    } catch (x) {
+      /* ohne Speicher nur bis zum Neuladen */
+    }
+  }
+
+  // Unter den Knöpfen: angelegte Aufgabe, Hinweis nach dem Senden, Frage-Feld, Fragen mit Antworten
+  static untenHtml(karte, k, e) {
+    const esc = PebsWeitergeben.esc;
+    let html = PebsWeitergeben.angelegtHtml(k);
+    if (!e || e.fragen === false) return html;
+    const h = PebsWeitergeben.hinweise.get(k);
+    if (h && Date.now() - h.zeit < 120000) html += `<div class="pebs-wg-klein">${esc(h.text)}</div>`;
+    const f = karte.__pebsWgFrage;
+    if (f && f.k === k) html += PebsWeitergeben.formularHtml(f, k, e);
+    return html + PebsWeitergeben.fragenHtml(karte, k, e);
+  }
+
+  // Nach einer Änderung nur die Teile unter den Knöpfen neu zeichnen (die Karte selbst bleibt, wie sie ist)
+  static aktualisieren(karte, k) {
+    const w = karte.shadowRoot;
+    if (!w || typeof w.querySelectorAll !== "function") return;
+    const e = karte.__pebsWg && karte.__pebsWg.get(k);
+    w.querySelectorAll(`[data-pebs-wg-unten="${k}"]`).forEach((u) => {
+      u.innerHTML = PebsWeitergeben.untenHtml(karte, k, e);
+    });
+  }
+
+  // ---- Claude fragen (über den peBs Assistenten)
+
+  static fragenDa(karte, e) {
+    if (!e || e.fragen === false || !e.quelle) return false;
+    const h = karte && karte._hass;
+    if (!(h && h.services && h.services.pebs_assistent && h.services.pebs_assistent.frage)) return false;
+    const c = PebsWeitergeben.fragenCache.get(e.quelle);
+    return !(c && c.darf === false);
+  }
+
+  static fragenLaden(karte, herkunft, jetzt = false) {
+    const hass = karte && karte._hass;
+    if (!hass || typeof hass.callWS !== "function") return Promise.resolve();
+    let c = PebsWeitergeben.fragenCache.get(herkunft);
+    if (!c) {
+      c = { zeit: 0, liste: [], darf: true, laedt: null, karten: new Set() };
+      PebsWeitergeben.fragenCache.set(herkunft, c);
+    }
+    c.karten.add(karte);
+    if (c.laedt) return c.laedt;
+    if (!jetzt && Date.now() - c.zeit < 120000) return Promise.resolve();
+    c.laedt = hass.callWS({ type: "pebs_assistent/fragen", herkunft }).then((r) => {
+      c.liste = (r && r.fragen) || [];
+      c.sofort = !!(r && r.sofort);
+      c.naechster = (r && r.naechster_lauf) || "";
+      c.darf = true;
+    }).catch((err) => {
+      if (err && (err.code === "unauthorized" || /unauthori/i.test(String(err.message || err.code || "")))) c.darf = false;
+    }).finally(() => {
+      c.zeit = Date.now();
+      c.laedt = null;
+      [...c.karten].forEach((kt) => {
+        if (kt.isConnected === false) {
+          c.karten.delete(kt);
+          return;
+        }
+        (kt.__pebsWg ? [...kt.__pebsWg.entries()] : []).forEach(([k, e]) => {
+          if (e.quelle === herkunft) PebsWeitergeben.aktualisieren(kt, k);
+        });
+      });
+      // Offene Fragen: in einer Minute wieder nachsehen
+      clearTimeout(c.uhr);
+      if (c.karten.size && c.liste.some((f) => (f.auftraege || []).some((x) => PebsWeitergeben.OFFEN.includes(x.status)))) {
+        c.uhr = setTimeout(() => {
+          const kt = [...c.karten].find((x) => x.isConnected !== false);
+          if (kt) PebsWeitergeben.fragenLaden(kt, herkunft, true);
+        }, 60000);
+      }
+    });
+    return c.laedt;
+  }
+
+  static fragenFormular(karte, k) {
+    const alt = karte.__pebsWgFrage;
+    karte.__pebsWgFrage = alt && alt.k === k ? null : { k, text: "", wann: "sofort" };
+    if (alt && alt.k !== k) PebsWeitergeben.aktualisieren(karte, alt.k);
+    PebsWeitergeben.aktualisieren(karte, k);
+    if (karte.__pebsWgFrage) {
+      const feld = karte.shadowRoot && karte.shadowRoot.querySelector(`[data-pebs-wg-unten="${k}"] textarea`);
+      if (feld) feld.focus();
+    }
+  }
+
+  static formularHtml(f, k, e) {
+    const esc = PebsWeitergeben.esc;
+    const c = PebsWeitergeben.fragenCache.get(e.quelle) || {};
+    const optionen = [["sofort", c.sofort === false ? "Sofort (ohne Token: beim nächsten Lauf)" : "Sofort"], ["stunden:1", "In 1 Stunde"],
+      ["stunden:3", "In 3 Stunden"], ["morgen", "Morgen früh"], ["lauf", "Mit dem nächsten Lauf"]];
+    return `<div class="pebs-wg-form"><textarea data-pebs-wg-feld="text" rows="2" placeholder="Frage an Claude zu diesem Eintrag – z. B. „Was ist das?“ oder „Was soll ich tun?“">${esc(f.text || "")}</textarea>`
+      + `<div class="pebs-wg-zeile"><select data-pebs-wg-feld="wann">${optionen.map(([w, t]) => `<option value="${w}"${w === f.wann ? " selected" : ""}>${esc(t)}</option>`).join("")}</select>`
+      + `<button type="button" class="pebs-wg-knopf" data-pebs-wg="senden" data-pebs-wg-k="${k}"><ha-icon icon="mdi:send"></ha-icon><span>Senden</span></button>`
+      + `<button type="button" class="pebs-wg-knopf pebs-wg-leise" data-pebs-wg="fragen-zu" data-pebs-wg-k="${k}"><span>Abbrechen</span></button></div>`
+      + `<div class="pebs-wg-klein">Claude bekommt dazu den Text dieses Eintrags (wie bei „Kopieren“) und kann in peBs Kontoauszüge und Paperless nachsehen – nur lesend. Beantwortet wird über die Claude-Aufgabe des peBs Assistenten.</div></div>`;
+  }
+
+  static async fragenSenden(karte, el, e, k) {
+    const f = karte.__pebsWgFrage || {};
+    const feld = karte.shadowRoot && karte.shadowRoot.querySelector(`[data-pebs-wg-unten="${k}"] textarea`);
+    const text = String((feld && feld.value) || f.text || "").trim();
+    if (!text) {
+      PebsWeitergeben.meldung(karte, el, "Bitte eine Frage eingeben", false);
+      return;
+    }
+    const [wann, stunden] = String(f.wann || "sofort").split(":");
+    if (e.dom) e.text = PebsWeitergeben.bereichText(el, e);
+    el.disabled = true;
+    try {
+      const r = await karte._hass.callWS({
+        type: "call_service", domain: "pebs_assistent", service: "frage", return_response: true,
+        service_data: {
+          herkunft: e.quelle, schluessel: k, titel: PebsWeitergeben.kuerzen(e.titel || "", 160),
+          kontext: PebsWeitergeben.kuerzen([e.titel, e.text].filter(Boolean).join("\n\n"), 4000), text, wann,
+          ...(stunden ? { stunden: Number(stunden) } : {}), pfad: `${window.location.pathname}${window.location.search}`.slice(0, 300),
+        },
+      });
+      const a = (r && r.response) || {};
+      if (!a.ok) throw new Error(a.fehler || "Senden ging nicht.");
+      karte.__pebsWgFrage = null;
+      PebsWeitergeben.hinweise.set(k, { text: a.hinweis || "Gesendet.", zeit: Date.now() });
+      PebsWeitergeben.aktualisieren(karte, k);
+      await PebsWeitergeben.fragenLaden(karte, e.quelle, true);
+    } catch (err) {
+      PebsWeitergeben.meldung(karte, el, `Ging nicht: ${(err && err.message) || err}`, false);
+    } finally {
+      el.disabled = false;
+    }
+  }
+
+  static zeitText(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const heute = new Date();
+    const uhr = d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+    if (d.toDateString() === heute.toDateString()) return `heute ${uhr}`;
+    const morgen = new Date(heute.getTime() + 86400000);
+    if (d.toDateString() === morgen.toDateString()) return `morgen ${uhr}`;
+    return `${d.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" })} ${uhr}`;
+  }
+
+  static fragenHtml(karte, k, e) {
+    const c = PebsWeitergeben.fragenCache.get(e.quelle);
+    const f = c && (c.liste || []).find((x) => x.schluessel === k);
+    if (!f || !(f.auftraege || []).length) return "";
+    const esc = PebsWeitergeben.esc;
+    const zt = PebsWeitergeben.zeitText;
+    const lauf = `beim nächsten Lauf${c.naechster ? ` (${zt(c.naechster)})` : ""}`;
+    return f.auftraege.slice(-5).map((x) => {
+      const stand = {
+        geplant: `geplant für ${zt(x.faellig)}`,
+        faellig: x.wann === "lauf" || !c.sofort ? `kommt ${lauf} dran` : "Claude wird gestartet …",
+        laeuft: `Claude arbeitet daran${x.gestartet ? ` (seit ${zt(x.gestartet)})` : ""}`,
+        beantwortet: `beantwortet ${zt(x.beantwortet)}`,
+        abgebrochen: "abgebrochen",
+        fehler: x.fehler || "nicht beantwortet",
+      }[x.status] || x.status;
+      const neu = x.status === "beantwortet" && (!x.gelesen || PebsWeitergeben.neuGezeigt.has(x.id));
+      if (x.status === "beantwortet" && !x.gelesen && !PebsWeitergeben.neuGezeigt.has(x.id)) {
+        PebsWeitergeben.neuGezeigt.add(x.id);
+        karte._hass.callWS({ type: "call_service", domain: "pebs_assistent", service: "auftrag", service_data: { aktion: "gelesen", auftrag: x.id } }).catch(() => {});
+      }
+      const offen = PebsWeitergeben.OFFEN.includes(x.status);
+      let html = `<div class="pebs-wg-auftrag${neu ? " pebs-wg-neu" : ""}"><div class="pebs-wg-q"><ha-icon icon="mdi:account-question-outline"></ha-icon><div><div class="pebs-wg-text">${esc(x.text)}</div><div class="pebs-wg-klein">${esc(stand)}${neu ? " · <b>neu</b>" : ""}</div></div></div>`;
+      if (x.antwort) {
+        const quellen = (x.quellen || []).map((q) => q.titel || (q.paperless_id ? `Paperless #${q.paperless_id}` : "")).filter(Boolean);
+        const wg = PebsWeitergeben.knoepfe(karte, {
+          id: `antwort:${x.id}`, titel: `Antwort von Claude: ${e.titel || ""}`, fragen: false, quelle: e.quelle, tags: e.tags,
+          aufgabe: `${e.titel || ""}: ${String(x.text || "").split("\n")[0]}`, kopieren: x.antwort,
+          text: [`Frage (${zt(x.erstellt)}):\n${x.text}`, `Antwort von Claude (${zt(x.beantwortet)}):\n${x.antwort}`, quellen.length ? `Quellen:\n${quellen.map((q) => `• ${q}`).join("\n")}` : "", `Zum Eintrag:\n${e.text || ""}`].filter(Boolean).join("\n\n"),
+        }, { kompakt: true });
+        html += `<div class="pebs-wg-a"><ha-icon icon="mdi:robot-outline"></ha-icon><div><div class="pebs-wg-text">${esc(x.antwort)}</div>${quellen.length ? `<div class="pebs-wg-klein">Quellen: ${esc(quellen.join(" · "))}</div>` : ""}${wg}</div></div>`;
+      }
+      html += `<div class="pebs-wg-zeile"><button type="button" class="pebs-wg-knopf pebs-wg-leise" data-pebs-wg="frage-weg" data-pebs-wg-k="${k}" data-pebs-wg-q="${esc(x.id)}" data-pebs-wg-aktion="${offen ? "abbrechen" : "entfernen"}"><span>${offen ? "Abbrechen" : "Entfernen"}</span></button></div>`;
+      return `${html}</div>`;
+    }).join("");
+  }
+
+  static async frageWeg(karte, el) {
+    const k = el.dataset.pebsWgK;
+    const e = karte.__pebsWg && karte.__pebsWg.get(k);
+    el.disabled = true;
+    try {
+      await karte._hass.callWS({ type: "call_service", domain: "pebs_assistent", service: "auftrag", return_response: true, service_data: { aktion: el.dataset.pebsWgAktion, auftrag: el.dataset.pebsWgQ } });
+    } catch (err) {
+      PebsWeitergeben.meldung(karte, el, `Ging nicht: ${(err && err.message) || err}`, false);
+    }
+    if (e) await PebsWeitergeben.fragenLaden(karte, e.quelle, true);
+  }
+
+  // Kurze Rückmeldung am Knopf (ist er inzwischen neu gezeichnet, am neuen)
+  static meldung(karte, el, text, ok = true) {
+    const w = karte.shadowRoot;
+    if (el && !el.isConnected && w && typeof w.querySelector === "function") {
+      el = w.querySelector(`[data-pebs-wg="${el.dataset.pebsWg}"][data-pebs-wg-k="${el.dataset.pebsWgK}"]`) || el;
+    }
+    if (!el || !el.isConnected) return;
+    if (el.__pebsWgVorher === undefined) el.__pebsWgVorher = el.innerHTML;
+    el.innerHTML = `<ha-icon icon="${ok ? "mdi:check" : "mdi:alert-circle-outline"}"></ha-icon><span>${PebsWeitergeben.esc(text)}</span>`;
+    el.classList.toggle("pebs-wg-ok", !!ok);
+    el.classList.toggle("pebs-wg-fehler", !ok);
+    clearTimeout(el.__pebsWgUhr);
+    el.__pebsWgUhr = setTimeout(() => {
+      el.innerHTML = el.__pebsWgVorher;
+      el.__pebsWgVorher = undefined;
+      el.classList.remove("pebs-wg-ok", "pebs-wg-fehler");
+    }, 2500);
+  }
+
+  static navigieren(pfad) {
+    if (!pfad) return;
+    if (/^https?:/i.test(pfad)) {
+      window.open(pfad, "_blank", "noopener");
+      return;
+    }
+    window.history.pushState(null, "", pfad);
+    window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+  }
+
+  static esc(s) {
+    return String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+}
+PebsWeitergeben.FA_KARTE = "familienaufgaben-karte";
+PebsWeitergeben.SPEICHER = "pebs-weitergeben-aufgaben";
+PebsWeitergeben.OFFEN = ["geplant", "faellig", "laeuft"];
+PebsWeitergeben.liste = null;
+PebsWeitergeben.fragenCache = new Map(); // Herkunft → { zeit, liste, darf, sofort, naechster, laedt, karten, uhr }
+PebsWeitergeben.hinweise = new Map(); // Schlüssel → Hinweis nach dem Senden
+PebsWeitergeben.neuGezeigt = new Set(); // Antworten, die beim Zeigen neu waren (bleiben bis zum Neuladen markiert)
+PebsWeitergeben.STIL = `.pebs-wg { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:8px 0 2px; }
+  .pebs-wg .pebs-wg-knopf.pebs-wg-knopf { all:unset; box-sizing:border-box; display:inline-flex; align-items:center; gap:5px; min-height:30px;
+    padding:4px 12px; margin:0; border-radius:16px; border:1px solid var(--divider-color, #ddd); font:inherit; font-size:.85rem; line-height:1.2;
+    white-space:nowrap; color:var(--primary-color, #03a9f4); background:transparent; cursor:pointer; -webkit-user-select:none; user-select:none; }
+  .pebs-wg .pebs-wg-knopf.pebs-wg-knopf ha-icon { --mdc-icon-size:18px; width:18px; height:18px; display:inline-flex; flex:none; margin:0; color:inherit; }
+  .pebs-wg .pebs-wg-knopf.pebs-wg-knopf:hover { background:rgba(var(--rgb-primary-color, 3, 169, 244), .08); }
+  .pebs-wg .pebs-wg-knopf.pebs-wg-knopf:focus-visible { outline:2px solid var(--primary-color, #03a9f4); outline-offset:1px; }
+  .pebs-wg .pebs-wg-knopf.pebs-wg-knopf[disabled] { opacity:.55; cursor:progress; }
+  .pebs-wg .pebs-wg-knopf.pebs-wg-knopf.pebs-wg-ok { color:var(--success-color, #43a047); border-color:currentColor; }
+  .pebs-wg .pebs-wg-knopf.pebs-wg-knopf.pebs-wg-fehler { color:var(--error-color, #db4437); border-color:currentColor; white-space:normal; }
+  .pebs-wg .pebs-wg-knopf.pebs-wg-knopf.pebs-wg-leise { color:var(--secondary-text-color, #727272); }
+  .pebs-wg.pebs-wg-kompakt { margin:6px 0 0; gap:4px; }
+  .pebs-wg.pebs-wg-kompakt .pebs-wg-knopf.pebs-wg-knopf { min-height:26px; padding:2px 9px; font-size:.78rem; }
+  .pebs-wg.pebs-wg-kompakt .pebs-wg-knopf.pebs-wg-knopf ha-icon { --mdc-icon-size:16px; width:16px; height:16px; }
+  .pebs-wg .pebs-wg-unten { flex-basis:100%; min-width:0; display:flex; flex-direction:column; gap:6px; }
+  .pebs-wg .pebs-wg-unten:empty { display:none; }
+  .pebs-wg .pebs-wg-angelegt { display:flex; align-items:center; gap:6px; font-size:.82rem; color:var(--secondary-text-color, #727272); }
+  .pebs-wg .pebs-wg-angelegt ha-icon { --mdc-icon-size:16px; width:16px; height:16px; display:inline-flex; flex:none; margin:0; color:var(--success-color, #43a047); }
+  .pebs-wg .pebs-wg-angelegt a { color:var(--primary-color, #03a9f4); cursor:pointer; text-decoration:none; }
+  .pebs-wg .pebs-wg-klein { font-size:.78rem; line-height:1.35; color:var(--secondary-text-color, #727272); }
+  .pebs-wg .pebs-wg-form { display:flex; flex-direction:column; gap:6px; padding:8px; border:1px solid var(--divider-color, #ddd); border-radius:10px; }
+  .pebs-wg .pebs-wg-form textarea { box-sizing:border-box; width:100%; min-height:54px; resize:vertical; margin:0; font:inherit; font-size:.9rem;
+    padding:6px 8px; border-radius:8px; border:1px solid var(--divider-color, #ddd); background:var(--card-background-color, #fff); color:var(--primary-text-color, #212121); }
+  .pebs-wg .pebs-wg-form select { box-sizing:border-box; max-width:100%; margin:0; font:inherit; font-size:.85rem; padding:4px 6px; border-radius:8px;
+    border:1px solid var(--divider-color, #ddd); background:var(--card-background-color, #fff); color:var(--primary-text-color, #212121); }
+  .pebs-wg .pebs-wg-zeile { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+  .pebs-wg .pebs-wg-auftrag { border:1px solid var(--divider-color, #ddd); border-radius:10px; padding:6px 10px; font-size:.88rem; line-height:1.4; }
+  .pebs-wg .pebs-wg-auftrag.pebs-wg-neu { border-color:var(--success-color, #43a047); }
+  .pebs-wg .pebs-wg-q, .pebs-wg .pebs-wg-a { display:flex; align-items:flex-start; gap:8px; }
+  .pebs-wg .pebs-wg-q > div, .pebs-wg .pebs-wg-a > div { min-width:0; flex:1; }
+  .pebs-wg .pebs-wg-a { margin-top:6px; padding-top:6px; border-top:1px dashed var(--divider-color, #ddd); }
+  .pebs-wg .pebs-wg-q > ha-icon, .pebs-wg .pebs-wg-a > ha-icon { --mdc-icon-size:18px; width:18px; height:18px; display:inline-flex; flex:none; margin:1px 0 0; color:var(--secondary-text-color, #727272); }
+  .pebs-wg .pebs-wg-a > ha-icon { color:var(--primary-color, #03a9f4); }
+  .pebs-wg .pebs-wg-text { white-space:pre-line; overflow-wrap:anywhere; }
+  .pebs-wg .pebs-wg-auftrag .pebs-wg-zeile { margin-top:4px; }
+  @media print { .pebs-wg { display:none !important; } }`;
+// ------------------------------------------------------------------ Ende „Weitergeben“
+
+// ----- Darstellung ------------------------------------------------------------------------------------------------
+
+const SAA_HINWEIS = {
+  time_to_bed_alarm_alert: "Erinnerung: Zeit fürs Bett", wake_up_check: "Wach-Kontrolle",
+  show_skip_next_alarm: "Hinweis: nächsten Wecker auslassen?",
+};
+
+const SAA_CSS = `
+:host { display: block; }
+ha-card { padding: 12px 14px 12px; overflow: hidden; }
+.kopf { display: flex; align-items: center; gap: 8px; }
+.kopf .titel { display: flex; align-items: center; gap: 8px; font-size: 1.25em; font-weight: 500; flex: 1; min-width: 0; }
+.kopf .titel ha-icon { color: var(--state-icon-color, var(--primary-color)); }
+.kopf .titel span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kopf .stand { font-size: .74em; color: var(--secondary-text-color); white-space: nowrap; }
+.neu { all: unset; cursor: pointer; display: inline-flex; width: 34px; height: 34px; align-items: center; justify-content: center;
+  border-radius: 50%; color: var(--secondary-text-color); }
+.neu:hover { background: rgba(127,127,127,.12); }
+.neu:focus-visible { outline: 2px solid var(--primary-color); }
+.neu.laeuft ha-icon { animation: saa-dreh .9s linear infinite; color: var(--primary-color); }
+@keyframes saa-dreh { to { transform: rotate(360deg); } }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 2px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 14px; font-size: .8em;
+  background: rgba(127,127,127,.12); }
+.chip ha-icon { --mdc-icon-size: 16px; color: var(--secondary-text-color); }
+.chip.live { background: rgba(67,160,71,.18); }
+.chip .punkt { width: 8px; height: 8px; border-radius: 50%; background: #43a047; animation: saa-puls 1.6s ease-in-out infinite; }
+@keyframes saa-puls { 50% { opacity: .25; } }
+.wahl { display: flex; align-items: center; gap: 6px; margin: 10px 0 6px; }
+.wahl .mitte { flex: 1; text-align: center; min-width: 0; }
+.wahl .mitte b { display: block; font-size: 1.05em; }
+.wahl .mitte small { color: var(--secondary-text-color); font-size: .78em; }
+.pfeil { all: unset; cursor: pointer; width: 36px; height: 36px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; color: var(--primary-color); }
+.pfeil:hover { background: rgba(127,127,127,.12); }
+.pfeil[disabled] { opacity: .25; cursor: default; pointer-events: none; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 8px; margin: 6px 0 10px; }
+.kpi { border-radius: 12px; padding: 8px 10px; background: rgba(127,127,127,.08); border-left: 3px solid var(--f, var(--divider-color));
+  min-width: 0; box-sizing: border-box; }
+.kpi .w { font-size: 1.2em; font-weight: 600; line-height: 1.2; }
+.kpi .w small { font-size: .62em; font-weight: 500; color: var(--secondary-text-color); }
+.kpi .n { font-size: .76em; color: var(--secondary-text-color); margin-top: 1px; }
+.kpi .x { font-size: .72em; color: var(--secondary-text-color); margin-top: 3px; line-height: 1.3; overflow-wrap: anywhere; }
+.kpi .balken { height: 4px; border-radius: 2px; background: rgba(127,127,127,.2); margin-top: 6px; overflow: hidden; }
+.kpi .balken i { display: block; height: 100%; background: var(--f, var(--primary-color)); }
+.kpi[data-tip] { cursor: help; }
+.diagramm { width: 100%; margin: 4px 0 0; }
+.diagramm svg { width: 100%; height: auto; display: block; overflow: visible; }
+.diagramm text { fill: var(--secondary-text-color); font-size: 11px; font-family: inherit; }
+.diagramm [data-nacht] { cursor: pointer; }
+.legende { display: flex; flex-wrap: wrap; gap: 3px 12px; font-size: .74em; color: var(--secondary-text-color); margin: 4px 0 8px; }
+.legende i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.text { font-size: .88em; line-height: 1.45; margin: 4px 0 2px; }
+.text p { margin: 0 0 3px; }
+.notiz { font-size: .8em; color: var(--secondary-text-color); margin: -2px 0 8px; }
+.tag { display: inline-block; padding: 0 6px; border-radius: 8px; background: rgba(127,127,127,.14); margin: 0 4px 2px 0; }
+.abschnitt { margin-top: 16px; border-top: 1px solid var(--divider-color); padding-top: 10px; }
+.abschnitt > .h { font-weight: 500; font-size: 1.02em; margin-bottom: 6px; }
+.abschnitt > .h small { font-weight: normal; color: var(--secondary-text-color); font-size: .78em; margin-left: 6px; }
+.unter { font-size: .8em; color: var(--secondary-text-color); margin: 10px 0 2px; font-weight: 500; }
+.tabelle { overflow-x: auto; margin-top: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: .8em; }
+th, td { padding: 5px 5px; text-align: right; border-bottom: 1px solid var(--divider-color); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--secondary-text-color); font-weight: 500; }
+tr[data-nacht] { cursor: pointer; }
+tr.gewaehlt td { background: rgba(var(--rgb-primary-color, 3, 169, 244), .12); }
+.q { display: inline-block; min-width: 24px; padding: 1px 6px; border-radius: 10px; color: #fff; font-weight: 600; text-align: center; }
+.leer { padding: 16px 4px; color: var(--secondary-text-color); text-align: center; font-size: .9em; }
+.fehler { color: var(--error-color, #db4437); }
+details { margin-top: 10px; font-size: .84em; }
+summary { cursor: pointer; color: var(--primary-color); }
+details ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.45; }
+details li { margin-bottom: 4px; }
+details p { margin: 8px 2px 0; color: var(--secondary-text-color); line-height: 1.45; }
+details code { font-size: .95em; }
+`;
+
+function saaTitel(text) {
+  return `<title>${saaEsc(text)}</title>`;
+}
+
+function saaZahlFix(v) {
+  return Math.round(v * 10) / 10;
+}
+
+// Schlafverlauf einer Nacht: Phasen (live oder Blockgrafik der App), Wecker, Geräusche
+function saaHypnoSvg(n, tz, jetzt, W = 640) {
+  const von = n.bettStart;
+  const bis = n.live ? Math.max(jetzt, von + 30 * SAA_MIN) : n.bettEnde;
+  if (!(bis > von)) return "";
+  const L = 62;
+  const R = 8;
+  const oben = 18;
+  const zeile = 22;
+  const gerY = oben + 4 * zeile + 6;
+  const gerH = 26;
+  const achse = gerY + gerH + 4;
+  const H = achse + 14;
+  const breite = W - L - R;
+  const x = (t) => saaZahlFix(L + (Math.min(bis, Math.max(von, t)) - von) / (bis - von) * breite);
+  const u = (t) => saaUhr(t, tz);
+  const reihen = ["wach", "rem", "leicht", "tief"];
+  const yr = (art) => oben + reihen.indexOf(art) * zeile;
+  const o = [];
+  reihen.forEach((art) => {
+    o.push(`<rect x="${L}" y="${yr(art)}" width="${breite}" height="${zeile - 2}" rx="3" fill="rgba(127,127,127,.07)"/>`);
+    o.push(`<text x="${L - 6}" y="${yr(art) + zeile / 2 + 3}" text-anchor="end">${SAA_PHASEN[art].name.replace("schlaf", "")}</text>`);
+  });
+  o.push(`<text x="${L - 6}" y="${gerY + 9}" text-anchor="end">Schnarchen</text>`);
+  o.push(`<text x="${L - 6}" y="${gerY + 23}" text-anchor="end">Geräusche</text>`);
+  if (n.quelle === "kalender" && n.schlafStart - n.bettStart >= SAA_MIN) {
+    o.push(`<rect x="${x(n.bettStart)}" y="${oben}" width="${saaZahlFix(x(n.schlafStart) - x(n.bettStart))}" height="${4 * zeile - 2}" fill="rgba(127,127,127,.18)">`
+      + `${saaTitel(`Einschlafen laut App: ${saaDauer(n.einschlafen, true)} (Tracking ab ${u(n.bettStart)}, Schlaf ab ${u(n.schlafStart)})`)}</rect>`);
+  }
+  if (n.smart && n.smart.ab) {
+    const e = (n.wecker && n.wecker.aus) || bis;
+    o.push(`<rect x="${x(n.smart.ab)}" y="${oben}" width="${Math.max(1, saaZahlFix(x(e) - x(n.smart.ab)))}" height="${4 * zeile - 2}" fill="rgba(251,192,45,.18)">`
+      + `${saaTitel(`Smartes Aufwecken ab ${u(n.smart.ab)}`)}</rect>`);
+  }
+  if (n.segmente.length) {
+    let pfad = "";
+    n.segmente.forEach((s, i) => {
+      const x1 = x(s.von);
+      const x2 = x(s.bis);
+      const y = yr(s.art);
+      const yc = y + (zeile - 2) / 2;
+      o.push(`<rect x="${x1}" y="${y + 3}" width="${Math.max(1, saaZahlFix(x2 - x1))}" height="${zeile - 8}" rx="2" fill="${SAA_PHASEN[s.art].farbe}">`
+        + `${saaTitel(`${SAA_PHASEN[s.art].name} ${u(s.von)}–${u(s.bis)} (${saaDauer((s.bis - s.von) / SAA_MIN, true)})`)}</rect>`);
+      pfad += (i ? `V${yc}` : `M${x1},${yc}`) + `H${x2}`;
+    });
+    o.push(`<path d="${pfad}" fill="none" stroke="var(--secondary-text-color)" stroke-opacity=".45" stroke-width="1"/>`);
+  } else if (n.graph && n.graph.length) {
+    const art = { 1: "tief", 2: "leicht", 3: "rem", 4: "wach" };
+    for (const g of n.graph) {
+      const st = (g.bis - g.von) / g.stufen.length;
+      g.stufen.forEach((s, i) => {
+        if (!s) return;
+        const a = art[s];
+        const t1 = g.von + i * st;
+        const t2 = t1 + st;
+        o.push(`<rect x="${x(t1)}" y="${yr(a) + 3}" width="${Math.max(1, saaZahlFix(x(t2) - x(t1) - 0.6))}" height="${zeile - 8}" rx="2" fill="${SAA_PHASEN[a].farbe}" fill-opacity=".8">`
+          + `${saaTitel(`App-Grafik ${u(t1)}–${u(t2)}: ${SAA_PHASEN[a].name}`)}</rect>`);
+      });
+    }
+  }
+  // Wecker, Schlummern, Aus, Schlaflied, Hinweise
+  if (n.smart && n.smart.vorher && n.smart.vorher >= von) {
+    o.push(`<g>${saaTitel(`45 min vor dem smarten Aufwecken: ${u(n.smart.vorher)}`)}<path d="M${x(n.smart.vorher)},3 v11" stroke="#fbc02d" stroke-width="2" stroke-dasharray="2 2"/></g>`);
+  }
+  if (n.wecker) {
+    for (const t of n.wecker.klingeln) {
+      o.push(`<g>${saaTitel(`Wecker klingelt ${u(t)}`)}<path d="M${x(t)},13 V${oben + 4 * zeile - 2}" stroke="#fb8c00" stroke-width="1" stroke-dasharray="3 3"/>`
+        + `<circle cx="${x(t)}" cy="8" r="5" fill="#fb8c00"/></g>`);
+    }
+    for (const t of n.wecker.schlummern) {
+      o.push(`<g>${saaTitel(`Schlummern ${u(t)}`)}<text x="${x(t)}" y="12" text-anchor="middle" style="fill:#9e9e9e;font-weight:700;font-size:11px">z</text></g>`);
+    }
+    if (n.wecker.aus) {
+      o.push(`<g>${saaTitel(`Wecker aus ${u(n.wecker.aus)}`)}<path d="M${saaZahlFix(x(n.wecker.aus) - 5)},8 l3,4 l7,-8" stroke="#43a047" stroke-width="2.2" fill="none"/></g>`);
+    }
+  }
+  if (n.schlaflied) {
+    const e = n.schlaflied.stopp || bis;
+    o.push(`<g>${saaTitel(`Schlaflied ${u(n.schlaflied.start)}–${n.schlaflied.stopp ? u(n.schlaflied.stopp) : "…"}`)}`
+      + `<path d="M${x(n.schlaflied.start)},4 H${Math.max(x(n.schlaflied.start) + 2, x(e))}" stroke="#7e57c2" stroke-width="3" stroke-linecap="round"/></g>`);
+  }
+  for (const h of n.hinweise || []) {
+    if (h.t >= von && h.t <= bis) o.push(`<g>${saaTitel(`${SAA_HINWEIS[h.typ] || h.typ} ${u(h.t)}`)}<circle cx="${x(h.t)}" cy="8" r="3.5" fill="#03a9f4"/></g>`);
+  }
+  // Geräusche
+  for (const ep of n.schnarchEpisoden) {
+    o.push(`<rect x="${x(ep.von)}" y="${gerY + 2}" width="${Math.max(1.5, saaZahlFix(x(ep.ende) - x(ep.von)))}" height="9" rx="1.5" fill="${SAA_GERAEUSCHE.snore.farbe}" fill-opacity=".85">`
+      + `${saaTitel(`Schnarchen ${u(ep.von)}–${u(ep.ende)}: ${ep.n} Meldungen ≈ ${saaDauer(ep.n * SAA_SCHNARCH_SEK / 60, true)}`)}</rect>`);
+  }
+  if (n.antiSchnarchen && n.antiSchnarchen.length) {
+    for (const ep of saaEpisoden(n.antiSchnarchen, 150e3, 60e3)) {
+      o.push(`<rect x="${x(ep.von)}" y="${gerY + 12}" width="${Math.max(1.5, saaZahlFix(x(ep.ende) - x(ep.von)))}" height="3" fill="#b71c1c">`
+        + `${saaTitel(`Anti-Schnarchen ${u(ep.von)}–${u(ep.bis)}: ${ep.n}×`)}</rect>`);
+    }
+  }
+  for (const e of n.geraeuschListe) {
+    const g = SAA_GERAEUSCHE[e.typ] || { name: e.typ, farbe: "#9e9e9e" };
+    o.push(`<rect x="${saaZahlFix(x(e.t) - 1)}" y="${gerY + 17}" width="2.5" height="8" fill="${g.farbe}">${saaTitel(`${g.name} ${u(e.t)}`)}</rect>`);
+  }
+  for (const e of n.apnoe || []) {
+    o.push(`<path d="M${x(e.t)},${gerY + 1} l4,7 h-8 z" fill="#d50000">${saaTitel(`Apnoe-Warnung ${u(e.t)}`)}</path>`);
+  }
+  if (!n.mitGeraeuschen) {
+    o.push(`<text x="${L + 4}" y="${gerY + 16}" style="font-style:italic">${n.laedtGeraeusche ? "Geräusche werden geladen …" : "Geräusche für diese Nacht nicht im Verlauf"}</text>`);
+  }
+  // Zeitachse
+  const schritt = bis - von > 9 * SAA_STD ? 2 : 1;
+  const p0 = saaTeile(von, tz);
+  for (let t = von - p0.min * SAA_MIN - (von % SAA_MIN) + SAA_STD; t <= bis; t += SAA_STD) {
+    const p = saaTeile(t, tz);
+    if (p.h % schritt) continue;
+    o.push(`<path d="M${x(t)},${oben} V${gerY + gerH}" stroke="rgba(127,127,127,.25)" stroke-width="1"/>`
+      + `<text x="${x(t)}" y="${achse + 9}" text-anchor="middle">${String(p.h).padStart(2, "0")}:00</text>`);
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Schlafverlauf">${o.join("")}</svg>`;
+}
+
+function saaNachtKurztext(n, tz) {
+  const t = [`Nacht auf ${saaTagText(n.key, true)}`, `Im Bett ${saaUhr(n.bettStart, tz)}–${n.live ? "jetzt" : saaUhr(n.bettEnde, tz)} (${saaDauer(n.imBett)})`];
+  if (n.dauer !== null) t.push(`Schlaf ${saaDauer(n.dauer)}`);
+  if (n.tief !== null) t.push(`Tiefschlaf ${saaProzent(n.tief)}`);
+  if (n.schnarchen !== null) t.push(`Schnarchen ${saaDauer(n.schnarchen, true)}`);
+  if (n.aufwachen !== null) t.push(`Aufgewacht ${n.aufwachen}×`);
+  if (n.qualitaet) t.push(`Qualität ${n.qualitaet.punkte}/100 (${n.qualitaet.stufe})`);
+  return t.join("\n");
+}
+
+// Nächte als Balken: Tiefschlaf, übriger Schlaf, wach im Bett; darüber die Schlafqualität
+function saaNaechteSvg(a, gewaehlt, tz, W = 640) {
+  const N = a.keys.length;
+  const L = 30;
+  const R = 4;
+  const oben = 26;
+  const hoch = 140;
+  const unten = oben + hoch;
+  const H = unten + 28;
+  const naechte = a.keys.map((k) => a.proKey.get(k) || null);
+  const maxMin = Math.max(10 * 60, a.zielMin + 60, ...naechte.filter(Boolean).map((n) => n.imBett || 0));
+  const y = (m) => saaZahlFix(unten - m / maxMin * hoch);
+  const slot = (W - L - R) / N;
+  const bw = saaZahlFix(Math.max(6, Math.min(30, slot * 0.6)));
+  const o = [];
+  for (let h = 2; h * 60 <= maxMin; h += 2) {
+    o.push(`<path d="M${L},${y(h * 60)} H${W - R}" stroke="rgba(127,127,127,.2)" stroke-width="1"/><text x="${L - 4}" y="${y(h * 60) + 3}" text-anchor="end">${h} h</text>`);
+  }
+  naechte.forEach((n, i) => {
+    const key = a.keys[i];
+    const cx = saaZahlFix(L + slot * (i + 0.5));
+    const x0 = saaZahlFix(cx - bw / 2);
+    const kt = saaKeyTeile(key);
+    const sel = key === gewaehlt;
+    const tage = `<text x="${cx}" y="${unten + 12}" text-anchor="middle"${sel ? ' style="fill:var(--primary-text-color);font-weight:700"' : ""}>${SAA_WT[kt.wt]}</text>`
+      + `<text x="${cx}" y="${unten + 23}" text-anchor="middle">${kt.t}.</text>`;
+    if (!n) {
+      o.push(`${tage}<text x="${cx}" y="${unten - 4}" text-anchor="middle" style="opacity:.5">–</text>`);
+      return;
+    }
+    const teile = [];
+    if (n.dauer !== null) {
+      const tief = n.tief !== null ? n.dauer * n.tief / 100 : 0;
+      teile.push(["tief", tief], ["leicht", n.dauer - tief], ["wach", Math.max(0, n.imBett - n.dauer)]);
+    } else {
+      teile.push(["unbekannt", n.imBett]);
+    }
+    let basis = 0;
+    const rects = [];
+    for (const [art, m] of teile) {
+      if (!(m > 0)) continue;
+      const y1 = y(basis + m);
+      const y2 = y(basis);
+      const farbe = art === "unbekannt" ? "#9e9e9e" : SAA_PHASEN[art].farbe;
+      rects.push(`<rect x="${x0}" y="${y1}" width="${bw}" height="${Math.max(0.5, saaZahlFix(y2 - y1))}" fill="${farbe}"${art === "wach" ? ' fill-opacity=".7"' : ""}/>`);
+      basis += m;
+    }
+    const q = n.qualitaet;
+    const yTop = y(Math.max(basis, 0));
+    const kreis = q && !n.live ? `<circle cx="${cx}" cy="${saaZahlFix(yTop - 11)}" r="9" fill="${saaStufeFarbe(q.stufe)}"/>`
+      + `<text x="${cx}" y="${saaZahlFix(yTop - 7.5)}" text-anchor="middle" style="fill:#fff;font-size:9px;font-weight:700">${q.punkte}</text>` : "";
+    const live = n.live ? `<text x="${cx}" y="${saaZahlFix(yTop - 6)}" text-anchor="middle" style="fill:#43a047;font-size:12px">●</text>` : "";
+    o.push(`<g data-nacht="${key}">${saaTitel(saaNachtKurztext(n, tz))}`
+      + `<rect x="${saaZahlFix(cx - slot / 2)}" y="2" width="${saaZahlFix(slot)}" height="${H - 2}" rx="6" fill="${sel ? "rgba(var(--rgb-primary-color, 3, 169, 244), .12)" : "transparent"}"/>`
+      + `${rects.join("")}${kreis}${live}${tage}</g>`);
+  });
+  o.push(`<path d="M${L},${y(a.zielMin)} H${W - R}" stroke="var(--primary-color)" stroke-dasharray="5 4" stroke-width="1.3" pointer-events="none"/>`
+    + `<text x="${L + 4}" y="${y(a.zielMin) - 4}" style="fill:var(--primary-color)" pointer-events="none">Ziel ${saaDauer(a.zielMin)}</text>`);
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Schlafdauer der letzten Nächte">${o.join("")}</svg>`;
+}
+
+// Schnarchen je Nacht (Minuten)
+function saaSchnarchSvg(a, gewaehlt, W = 640) {
+  const werte = a.keys.map((k) => {
+    const n = a.proKey.get(k);
+    return n && n.schnarchen !== null && n.schnarchen !== undefined ? n.schnarchen : null;
+  });
+  if (!werte.some((v) => v > 0)) return "";
+  const N = a.keys.length;
+  const L = 30;
+  const R = 4;
+  const oben = 14;
+  const hoch = 40;
+  const H = oben + hoch + 4;
+  const max = Math.max(60, ...werte.filter((v) => v !== null));
+  const slot = (W - L - R) / N;
+  const bw = saaZahlFix(Math.max(6, Math.min(30, slot * 0.6)));
+  const o = [`<text x="${L - 4}" y="${oben + hoch - 2}" text-anchor="end">0</text>`];
+  werte.forEach((v, i) => {
+    const key = a.keys[i];
+    const cx = saaZahlFix(L + slot * (i + 0.5));
+    if (v === null) return;
+    const h = saaZahlFix(v / max * hoch);
+    const sel = key === gewaehlt;
+    o.push(`<g data-nacht="${key}">${saaTitel(`Schnarchen ${saaTagText(key)}: ${saaDauer(v, true)}`)}`
+      + `<rect x="${saaZahlFix(cx - slot / 2)}" y="0" width="${saaZahlFix(slot)}" height="${H}" fill="${sel ? "rgba(var(--rgb-primary-color, 3, 169, 244), .12)" : "transparent"}"/>`
+      + `<rect x="${saaZahlFix(cx - bw / 2)}" y="${saaZahlFix(oben + hoch - h)}" width="${bw}" height="${Math.max(0.5, h)}" fill="${SAA_GERAEUSCHE.snore.farbe}" fill-opacity=".85"/>`
+      + (v > 0 ? `<text x="${cx}" y="${saaZahlFix(oben + hoch - h - 3)}" text-anchor="middle" style="font-size:9px">${Math.round(v)}′</text>` : "")
+      + "</g>");
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Schnarchen je Nacht">${o.join("")}</svg>`;
+}
+
+// Schlafenszeiten: wann ins Bett, wann eingeschlafen, wann aufgestanden
+function saaZeitenSvg(a, tz, gewaehlt, W = 640) {
+  const naechte = a.keys.slice().reverse().map((k) => a.proKey.get(k)).filter(Boolean);
+  if (!naechte.length) return "";
+  const lage = (n) => {
+    const b = saaAbMittag(n.bettStart, tz);
+    let s = saaAbMittag(n.schlafStart, tz);
+    let e = saaAbMittag(n.schlafEnde, tz);
+    let f = saaAbMittag(n.bettEnde, tz);
+    if (s < b) s += 1440;
+    if (e < b) e += 1440;
+    if (f < b) f += 1440;
+    const w = n.wecker && n.wecker.erst ? saaAbMittag(n.wecker.erst, tz) : null;
+    return { b, s, e, f, w: w !== null && w < b ? w + 1440 : w };
+  };
+  const lagen = naechte.map(lage);
+  let lo = Math.min(...lagen.map((l) => l.b));
+  let hi = Math.max(...lagen.map((l) => l.f));
+  lo = Math.max(0, Math.floor(lo / 60) * 60 - 30);
+  hi = Math.ceil(hi / 60) * 60 + 30;
+  if (hi - lo < 8 * 60) hi = lo + 8 * 60;
+  const L = 62;
+  const R = 8;
+  const zeile = 17;
+  const oben = 2;
+  const H = oben + naechte.length * zeile + 16;
+  const xm = (m) => saaZahlFix(L + (m - lo) / (hi - lo) * (W - L - R));
+  const o = [];
+  const schritt = hi - lo > 14 * 60 ? 180 : 120;
+  for (let m = Math.ceil(lo / schritt) * schritt; m <= hi; m += schritt) {
+    o.push(`<path d="M${xm(m)},${oben} V${H - 14}" stroke="rgba(127,127,127,.2)" stroke-width="1"/>`
+      + `<text x="${xm(m)}" y="${H - 3}" text-anchor="middle">${saaUhrAbMittag(m)}</text>`);
+  }
+  naechte.forEach((n, i) => {
+    const l = lagen[i];
+    const y = oben + i * zeile;
+    const sel = n.key === gewaehlt;
+    const teile = [`<rect x="0" y="${y}" width="${W}" height="${zeile}" fill="${sel ? "rgba(var(--rgb-primary-color, 3, 169, 244), .12)" : "transparent"}"/>`,
+      `<text x="${L - 6}" y="${y + 12}" text-anchor="end"${sel ? ' style="fill:var(--primary-text-color);font-weight:700"' : ""}>${saaTagText(n.key)}</text>`];
+    if (l.s > l.b) teile.push(`<rect x="${xm(l.b)}" y="${y + 4}" width="${Math.max(1, xm(l.s) - xm(l.b))}" height="${zeile - 8}" rx="2" fill="#9e9e9e" fill-opacity=".55"/>`);
+    teile.push(`<rect x="${xm(l.s)}" y="${y + 3}" width="${Math.max(1.5, xm(l.e) - xm(l.s))}" height="${zeile - 6}" rx="3" fill="${n.live ? "#43a047" : "#5c6bc0"}"/>`);
+    if (l.f > l.e) teile.push(`<rect x="${xm(l.e)}" y="${y + 4}" width="${Math.max(1, xm(l.f) - xm(l.e))}" height="${zeile - 8}" rx="2" fill="${SAA_PHASEN.wach.farbe}" fill-opacity=".6"/>`);
+    if (l.w !== null) teile.push(`<circle cx="${xm(l.w)}" cy="${y + zeile / 2}" r="3.2" fill="#fb8c00" stroke="var(--card-background-color, #fff)" stroke-width="1"/>`);
+    const tip = `${saaTagText(n.key, true)}: im Bett ${saaUhr(n.bettStart, tz)}, Schlaf ${saaUhr(n.schlafStart, tz)}–${n.live ? "…" : saaUhr(n.schlafEnde, tz)}`
+      + `${n.wecker && n.wecker.erst ? `, Wecker ${saaUhr(n.wecker.erst, tz)}` : ""}${n.live ? "" : `, aufgestanden ${saaUhr(n.bettEnde, tz)}`}`;
+    o.push(`<g data-nacht="${n.key}">${saaTitel(tip)}${teile.join("")}</g>`);
+  });
+  const s = a.schnitt;
+  if (s.bett !== null && s.naechte > 1) {
+    o.push(`<path d="M${xm(s.bett)},${oben} V${H - 14}" stroke="#5c6bc0" stroke-dasharray="3 3" stroke-width="1.2" pointer-events="none"/>`);
+  }
+  if (s.auf !== null && s.naechte > 1) {
+    o.push(`<path d="M${xm(s.auf < lo ? s.auf + 1440 : s.auf)},${oben} V${H - 14}" stroke="${SAA_PHASEN.wach.farbe}" stroke-dasharray="3 3" stroke-width="1.2" pointer-events="none"/>`);
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Schlafenszeiten">${o.join("")}</svg>`;
+}
+
+function saaKpi(name, wert, extra, farbe, anteil, tip) {
+  const balken = anteil !== undefined && anteil !== null && Number.isFinite(anteil)
+    ? `<div class="balken"><i style="width:${Math.max(0, Math.min(100, Math.round(anteil)))}%"></i></div>` : "";
+  return `<div class="kpi" style="--f:${farbe || "var(--divider-color)"}"${tip ? ` data-tip="${saaEsc(tip)}"` : ""}>`
+    + `<div class="w">${wert}</div><div class="n">${saaEsc(name)}</div>${extra ? `<div class="x">${extra}</div>` : ""}${balken}</div>`;
+}
+
+function saaQualiTip(q) {
+  return `<b>Schlafqualität ${q.punkte}/100 (${q.stufe})</b><br>` + q.teile.map((t) => `${saaEsc(t.name)}: ${saaFmt(t.punkte)} von ${t.max} – ${saaEsc(t.text)}`).join("<br>")
+    + (q.vollstaendig ? "" : "<br>Fehlende Werte zählen nicht; die übrigen werden auf 100 hochgerechnet.");
+}
+
+function saaKpis(n, a, tz) {
+  const k = [];
+  const e = saaEsc;
+  const q = n.qualitaet;
+  if (q) k.push(saaKpi(n.live ? "Schlafqualität bisher" : "Schlafqualität", `${q.punkte}<small> /100</small>`, e(q.stufe), saaStufeFarbe(q.stufe), q.punkte, saaQualiTip(q)));
+  if (n.dauer !== null) {
+    const fehlt = a.zielMin - n.dauer;
+    k.push(saaKpi(n.live ? "Schlaf bisher" : "Schlafdauer", saaDauer(n.dauer), `Ziel ${saaDauer(a.zielMin)}${n.live ? "" : fehlt > 0 ? ` · ${saaDauer(fehlt)} fehlen` : " · erreicht"}`,
+      "#5c6bc0", n.dauer / a.zielMin * 100));
+  }
+  k.push(saaKpi(n.live ? "Im Bett seit" : "Im Bett", n.live ? saaUhr(n.bettStart, tz) : `${saaUhr(n.bettStart, tz)}–${saaUhr(n.bettEnde, tz)}`,
+    `${saaDauer(n.imBett)}${n.effizienz !== null ? ` · Effizienz ${saaProzent(n.effizienz)}` : ""}${n.pausen ? ` · ${n.pausen}× pausiert` : ""}`, "#78909c",
+    null, n.effizienz !== null ? "Schlafeffizienz = Schlafdauer ÷ Zeit im Bett (Tracking-Start bis Tracking-Ende)" : ""));
+  if (n.quelle === "kalender") {
+    k.push(saaKpi("Einschlafen", saaDauer(n.einschlafen, true), n.einschlafen >= 1 ? `Tracking ${saaUhr(n.bettStart, tz)} · Schlaf ab ${saaUhr(n.schlafStart, tz)}` : "gleich eingeschlafen", "#90a4ae"));
+  }
+  if (n.tief !== null && n.dauer !== null) {
+    k.push(saaKpi("Tiefschlaf", saaProzent(n.tief), `≈ ${saaDauer(n.dauer * n.tief / 100)} · ${n.quelle === "kalender" ? "laut App" : "aus Live-Phasen"}`, SAA_PHASEN.tief.farbe, n.tief));
+  }
+  if (n.rem !== null) {
+    k.push(saaKpi("REM (live)", saaProzent(n.rem), `Leichtschlaf ${saaProzent(n.leicht)}`, SAA_PHASEN.rem.farbe, n.rem,
+      "Aus den Live-Phasen der Nacht. Die App bestimmt die Phasen erst am Morgen genau – die Live-Werte sind nur ungefähr."));
+  }
+  if (n.aufwachen !== null) {
+    const liste = (n.wachPhasen || []).slice(0, 4).map((w) => `${saaUhr(w.von, tz)} (${saaDauer((w.bis - w.von) / SAA_MIN, true)})`).join(", ");
+    k.push(saaKpi("Aufgewacht", `${n.aufwachen}×`, n.aufwachen ? (liste ? `${liste}${n.wachPhasen.length > 4 ? " …" : ""}` : "aus der App-Grafik") : "durchgeschlafen",
+      SAA_PHASEN.wach.farbe));
+  }
+  if (n.schnarchen !== null && n.schnarchen !== undefined) {
+    const anteil = n.dauer ? n.schnarchen / n.dauer * 100 : null;
+    k.push(saaKpi("Schnarchen", saaDauer(n.schnarchen, true), [anteil !== null ? `${saaProzent(anteil)} der Schlafzeit` : "",
+      n.antiSchnarchen && n.antiSchnarchen.length ? `Anti-Schnarchen ${n.antiSchnarchen.length}×` : ""].filter(Boolean).join(" · "), SAA_GERAEUSCHE.snore.farbe, anteil));
+  }
+  if (n.zyklen !== null && n.zyklen !== undefined) k.push(saaKpi("Schlafzyklen", saaFmt(n.zyklen), "laut App", "#26a69a"));
+  const andere = Object.entries(n.geraeuschZahl || {}).filter(([t]) => t !== "snore").map(([t, z]) => `${e((SAA_GERAEUSCHE[t] || {}).name || t)} ${z}×`);
+  if ((n.geraeusche !== null && n.geraeusche !== undefined) || andere.length) {
+    k.push(saaKpi("Geräusche", n.geraeusche !== null && n.geraeusche !== undefined ? saaProzent(n.geraeusche) : `${andere.length} Arten`,
+      andere.join(" · ") || "Anteil laut App", "#8d6e63"));
+  }
+  if (n.wecker) {
+    const w = n.wecker;
+    k.push(saaKpi("Wecker", saaUhr(w.erst || w.aus, tz), [`${w.schlummern.length}× Schlummern`, w.aus ? `aus ${saaUhr(w.aus, tz)}` : "",
+      n.smart && n.smart.ab ? `smart ab ${saaUhr(n.smart.ab, tz)}` : ""].filter(Boolean).join(" · "), "#fb8c00"));
+  }
+  if (n.apnoe && n.apnoe.length) k.push(saaKpi("Apnoe-Warnungen", `${n.apnoe.length}×`, n.apnoe.slice(0, 5).map((x) => saaUhr(x.t, tz)).join(", "), "#d50000"));
+  if (n.schlaflied) k.push(saaKpi("Schlaflied", saaUhr(n.schlaflied.start, tz), n.schlaflied.stopp ? `bis ${saaUhr(n.schlaflied.stopp, tz)}` : "läuft", "#7e57c2"));
+  if (n.bewertung !== null && n.bewertung !== undefined) k.push(saaKpi("Bewertung (App)", `${saaFmt(n.bewertung, n.bewertung % 1 ? 1 : 0)} ★`, "deine Sterne in der App", "#fdd835"));
+  if (n.fehlstarts) {
+    k.push(saaKpi("Fehlstarts vorher", `${n.fehlstarts}×`, `${saaUhr(n.fehlstartVon, tz)}–${saaUhr(n.fehlstartBis, tz)} · kurze Tracking-Abschnitte`, "#9e9e9e", null,
+      "Tracking-Abschnitte vor dieser Nacht, die die App nicht als Schlaf gespeichert hat bzw. die kürzer als 30 Minuten waren."));
+  }
+  for (const h of n.hinweise || []) {
+    k.push(saaKpi(SAA_HINWEIS[h.typ] || h.typ, saaUhr(h.t, tz), "Hinweis der App", "#03a9f4"));
+  }
+  return `<div class="kpis">${k.join("")}</div>`;
+}
+
+function saaEinschaetzung(n, a, tz) {
+  const s = [];
+  const S = a.schnitt;
+  const mehr = S.naechte > 1;
+  if (n.live) s.push(`Das Tracking läuft seit ${saaUhr(n.bettStart, tz)} – die Werte sind vorläufig.`);
+  if (n.dauer !== null && !n.live) {
+    const diff = n.dauer - a.zielMin;
+    s.push(`Geschlafen: ${saaDauer(n.dauer)} – ${Math.abs(diff) < 15 ? "genau dein Ziel" : diff > 0 ? `${saaDauer(diff)} über deinem Ziel` : `${saaDauer(-diff)} unter deinem Ziel`}`
+      + ` von ${saaDauer(a.zielMin)}${mehr && S.dauer !== null ? `. Schnitt der letzten ${S.naechte} Nächte: ${saaDauer(S.dauer)}` : ""}.`);
+  }
+  if (n.tief !== null) s.push(`Tiefschlaf ${saaProzent(n.tief)}${mehr && S.tief !== null ? ` (Schnitt ${saaProzent(S.tief)})` : ""}.`);
+  if (n.einschlafen >= 20) s.push(`Bis zum Einschlafen hat es ${saaDauer(n.einschlafen, true)} gedauert.`);
+  if (n.aufwachen) s.push(`Zwischendurch warst du ${n.aufwachen}× wach.`);
+  if (n.schnarchen) {
+    s.push(`Geschnarcht: ${saaDauer(n.schnarchen, true)}${n.dauer ? ` (${saaProzent(n.schnarchen / n.dauer * 100)} der Schlafzeit)` : ""}`
+      + `${n.antiSchnarchen && n.antiSchnarchen.length ? `; die Anti-Schnarch-Funktion hat ${n.antiSchnarchen.length}× ausgelöst` : ""}.`);
+  }
+  if (n.apnoe && n.apnoe.length) {
+    s.push(`Die App hat ${n.apnoe.length}× vor einer Atempause gewarnt. Kommt das öfter vor, lohnt es sich, das ärztlich abklären zu lassen.`);
+  }
+  if (n.wecker && n.wecker.schlummern.length) {
+    s.push(`Beim Wecker ${n.wecker.schlummern.length}× geschlummert${n.wecker.erst && n.wecker.aus ? ` – vom ersten Klingeln bis „aus“ ${saaDauer((n.wecker.aus - n.wecker.erst) / SAA_MIN, true)}` : ""}.`);
+  }
+  if (n.fehlstarts) s.push(`Vorher gab es ${n.fehlstarts} kurze Tracking-Abschnitte (${saaUhr(n.fehlstartVon, tz)}–${saaUhr(n.fehlstartBis, tz)}), die nicht zur Nacht zählen.`);
+  if (n.qualitaet && !n.live) s.push(`Schlafqualität: ${n.qualitaet.punkte} von 100 (${n.qualitaet.stufe}).`);
+  return s;
+}
+
+function saaSchnittKpis(a) {
+  const S = a.schnitt;
+  if (!S.naechte) return "";
+  const k = [];
+  k.push(saaKpi("Ø Schlafdauer", saaDauer(S.dauer), `Ziel ${saaDauer(a.zielMin)}`, "#5c6bc0", S.dauer !== null ? S.dauer / a.zielMin * 100 : null));
+  if (S.qualitaet !== null) k.push(saaKpi("Ø Schlafqualität", `${Math.round(S.qualitaet)}<small> /100</small>`, "", saaStufeFarbe(S.qualitaet >= 80 ? "gut" : S.qualitaet >= 60 ? "mittel" : "schlecht"), S.qualitaet));
+  if (S.tief !== null) k.push(saaKpi("Ø Tiefschlaf", saaProzent(S.tief), "", SAA_PHASEN.tief.farbe, S.tief));
+  if (S.schnarchen !== null) k.push(saaKpi("Ø Schnarchen", saaDauer(S.schnarchen, true), S.dauer ? `${saaProzent(S.schnarchen / S.dauer * 100)} der Schlafzeit` : "", SAA_GERAEUSCHE.snore.farbe));
+  k.push(saaKpi("Ø im Bett", `${saaUhrAbMittag(S.bett)}–${saaUhrAbMittag(S.auf)}`,
+    S.bettStreuung !== null ? `Zubettgehen schwankt um ±${saaDauer(S.bettStreuung, true)}` : "", "#78909c", null,
+    "Mittlere Uhrzeit von Tracking-Start und Tracking-Ende. Die Schwankung ist die Standardabweichung der Zubettgeh-Zeiten – je kleiner, desto regelmäßiger."));
+  if (S.defizitNaechte) {
+    k.push(saaKpi("Schlafdefizit", saaDauer(S.defizit), `letzte 7 Tage · ${S.defizitNaechte} ${S.defizitNaechte === 1 ? "Nacht" : "Nächte"} mit Daten`, "#e53935", null,
+      "Summe der fehlenden Schlafzeit unter deinem Ziel (Nächte über dem Ziel gleichen nichts aus). Nächte ohne Daten zählen nicht."));
+  }
+  if (S.aufwachen !== null) k.push(saaKpi("Ø Aufgewacht", `${saaFmt(S.aufwachen, 1)}×`, "", SAA_PHASEN.wach.farbe));
+  if (S.einschlafen !== null && S.einschlafen > 0) k.push(saaKpi("Ø Einschlafen", saaDauer(S.einschlafen, true), "", "#90a4ae"));
+  if (S.schlummern !== null) k.push(saaKpi("Ø Schlummern", `${saaFmt(S.schlummern, 1)}×`, "je Nacht mit Wecker", "#fb8c00"));
+  return `<div class="kpis">${k.join("")}</div>`;
+}
+
+function saaTabelle(a, tz, gewaehlt) {
+  const zeilen = a.keys.slice().reverse().map((k) => a.proKey.get(k)).filter(Boolean);
+  if (!zeilen.length) return "";
+  const z = zeilen.map((n) => {
+    const q = n.qualitaet;
+    return `<tr data-nacht="${n.key}"${n.key === gewaehlt ? ' class="gewaehlt"' : ""}>`
+      + `<td>${saaTagText(n.key)}${n.live ? " ●" : ""}</td>`
+      + `<td>${saaUhr(n.bettStart, tz)}–${n.live ? "…" : saaUhr(n.bettEnde, tz)}</td>`
+      + `<td>${saaDauer(n.dauer)}</td><td>${saaProzent(n.tief)}</td>`
+      + `<td>${n.schnarchen !== null && n.schnarchen !== undefined ? saaDauer(n.schnarchen, true) : "–"}</td>`
+      + `<td>${n.aufwachen !== null ? `${n.aufwachen}×` : "–"}</td>`
+      + `<td>${n.wecker && (n.wecker.erst || n.wecker.aus) ? saaUhr(n.wecker.erst || n.wecker.aus, tz) : "–"}</td>`
+      + `<td>${n.wecker ? `${n.wecker.schlummern.length}×` : "–"}</td>`
+      + `<td>${q ? `<span class="q" style="background:${saaStufeFarbe(q.stufe)}">${q.punkte}</span>` : "–"}</td></tr>`;
+  });
+  return `<div class="tabelle"><table><thead><tr><th>Nacht</th><th>Im Bett</th><th>Schlaf</th><th>Tief</th><th>Schnarchen</th>`
+    + `<th>Wach</th><th>Wecker</th><th>Schlummern</th><th>Qualität</th></tr></thead><tbody>${z.join("")}</tbody></table></div>`;
+}
+
+const SAA_WG_ERKL = "<b>Kopieren</b>, <b>Teilen</b>, <b>Als Aufgabe</b> und <b>Claude fragen</b>: Teilen schickt den Text an eine App (in der Android-App von Home Assistant „Teilen mit …“, dort „Nur einmal“ wählen), Als Aufgabe öffnet das Formular von peBs Familienaufgaben vorausgefüllt (Tag #Gesundheit), Claude fragen schickt die Frage samt Text an den peBs Assistenten – die Antwort steht darunter. Die Werte verlassen Home Assistant nur, wenn du teilst oder fragst; Claude stellt keine Diagnose.";
+
+function saaErklaerungen(ctx, offen) {
+  const auf = (id) => (offen && offen.has(id) ? " open" : "");
+  const kal = ctx.kalender ? `„${saaEsc((ctx.hass.states[ctx.kalender] && ctx.hass.states[ctx.kalender].attributes.friendly_name) || ctx.kalender)}“` : "keiner gefunden";
+  return `<details data-d="daten"${auf("daten")}><summary>So liest die Karte die Daten</summary><ul>`
+    + `<li><b>Kalender der App</b> (bei dir ${kal}): Jede gespeicherte Nacht steht dort mit Schlafdauer, Tiefschlaf, Zyklen, Geräuschen, Schnarchen, Kommentar, Ort und einer kleinen Blockgrafik. Die App rechnet diese Werte am Morgen aus der ganzen Nacht aus – sie sind die genauesten und gehen allem anderen vor. Der Kalender reicht so weit zurück, wie die App einträgt.</li>`
+    + "<li><b>Ereignisse</b> der Integration „Sleep as Android“: Tracking-Start und -Stopp (Zeit im Bett), Schlafphasen, Wecker (Klingeln, Schlummern, Aus), smartes Aufwecken, Geräusche, Anti-Schnarchen, Apnoe-Warnungen, Schlaflied, Hinweise sowie der nächste Wecker. Home Assistant hebt sie so lange auf wie den übrigen Verlauf (meist 10 Tage); ältere Nächte zeigt die Karte nur mit den Kalenderwerten.</li>"
+    + "<li><b>Schlafphasen im Verlauf</b> sind die Live-Meldungen der Nacht. Die App erkennt Phasen erst mit den Daten der ganzen Nacht sicher – Tiefschlaf live und laut App weichen deshalb voneinander ab. Ohne Live-Meldungen zeichnet die Karte die Blockgrafik der App: ▁ Tiefschlaf, ▂ leicht, ▅ REM, ▇ wach (so liest die Karte die Zeichen).</li>"
+    + `<li><b>Schnarchen</b>: Jede Schnarch-Meldung steht für ${SAA_SCHNARCH_SEK} Sekunden – so kommt auch die App auf ihre Schnarchzeit. Geräusche und Schlafgesundheit lädt die Karte zuerst für die letzten ${SAA_GROSS_TAGE} Tage, ältere Nächte erst beim Antippen.</li>`
+    + "<li><b>Einschlafen</b> = Tracking-Start bis zum Schlafbeginn, den die App einträgt. <b>Aufgewacht</b> = Wachphasen nach dem ersten Einschlafen; liegen weniger als 3 Minuten Schlaf dazwischen, zählen sie als eine, das Aufwachen am Morgen zählt nicht.</li>"
+    + `<li><b>Nächte</b> zählen zum Datum des Morgens. Tracking-Abschnitte, die die App nicht gespeichert hat oder die kürzer als ${SAA_FEHLSTART_MIN} Minuten sind, gelten als Fehlstart. Läuft das Tracking gerade, zeigt die Karte die Nacht live (grüner Punkt).</li>`
+    + "<li>Antippen eines Balkens, einer Zeile oder ‹ › wählt eine Nacht. Antippen von Diagrammteilen und Kacheln mit Hinweis zeigt die Werte zum Kopieren.</li>"
+    + "</ul></details>"
+    + `<details data-d="quali"${auf("quali")}><summary>Schlafqualität – so rechnet die Karte</summary><ul>`
+    + "<li>Eigene Schätzung von 0 bis 100 Punkten, keine medizinische Bewertung. Die App selbst liefert keinen Qualitätswert; gibst du dort Sterne, zeigt die Karte sie zusätzlich.</li>"
+    + `<li><b>Schlafdauer</b> bis 40 Punkte – volle Punkte ab deinem Ziel von ${saaDauer(ctx.zielMin)}.</li>`
+    + "<li><b>Tiefschlaf</b> bis 25 Punkte – volle Punkte ab 30 % (Wert der App).</li>"
+    + "<li><b>Durchschlafen</b> bis 20 Punkte – Schlafeffizienz (Schlafdauer ÷ Zeit im Bett): volle Punkte ab 95 %, keine unter 70 %.</li>"
+    + "<li><b>Schnarchen</b> bis 15 Punkte – keine Punkte, wenn du die Hälfte der Schlafzeit oder mehr schnarchst.</li>"
+    + "<li>Fehlt ein Wert, zählen die übrigen anteilig. Ab 80 Punkten <b>gut</b>, ab 60 <b>mittel</b>, darunter <b>schlecht</b>. Das Schlafdefizit summiert die fehlende Zeit unter dem Ziel der letzten 7 Tage.</li>"
+    + "</ul></details>"
+    + `<details data-d="wg"${auf("wg")}><summary>Kopieren, Teilen, Aufgabe, Claude fragen</summary><p>${SAA_WG_ERKL}</p></details>`
+    + `<details data-d="einst"${auf("einst")}><summary>Einstellungen der Karte</summary><ul>`
+    + "<li><code>titel</code>: Überschrift (Standard „Schlaf“)</li>"
+    + "<li><code>kalender</code>: Kalender, in den Sleep as Android die Nächte schreibt – leer = automatisch (ein Kalender mit „sleep“ oder „schlaf“ im Namen)</li>"
+    + "<li><code>geraet</code>: Gerät der Integration – leer = das mit den neuesten Ereignissen</li>"
+    + "<li><code>naechte</code>: Nächte im Verlauf, 3 bis 60 (Standard 10)</li>"
+    + "<li><code>ziel_stunden</code>: Ziel-Schlafdauer in Stunden (Standard 7,5)</li>"
+    + `</ul><p>peBs Sleep as Android ${SAA_VERSION}</p></details>`;
+}
+
+function saaWg(karte, id, titel, text) {
+  return PebsWeitergeben.knoepfe(karte, { id, titel, text, quelle: SAA_HERKUNFT, tags: ["Gesundheit"] }, { kompakt: true });
+}
+
+function saaKopf(ctx, laedt) {
+  const c = ctx.cfg;
+  const stand = ctx.d && ctx.d.geladen ? `Stand ${saaUhr(Math.max(ctx.d.geladen, ctx.d.bis || 0), ctx.tz)}` : "";
+  return `<div class="kopf"><div class="titel"><ha-icon icon="mdi:sleep"></ha-icon><span>${saaEsc(c.titel || SAA_STANDARD.titel)}</span></div>`
+    + `<div class="stand">${stand}</div>`
+    + `<button type="button" class="neu${laedt ? " laeuft" : ""}" data-a="neu" title="Aktualisieren – alles neu laden" aria-label="Aktualisieren"><ha-icon icon="mdi:refresh"></ha-icon></button></div>`;
+}
+
+function saaChips(ctx, a) {
+  const h = ctx.hass;
+  const r = (ctx.ents && ctx.ents.rollen) || {};
+  const c = [];
+  if (a && a.live) {
+    const ph = ((ctx.d.ereignisse || {}).phase || []).filter((e) => e.t >= a.live.bettStart && SAA_PHASE[e.typ]);
+    const letzte = ph[ph.length - 1];
+    c.push(`<span class="chip live"><span class="punkt"></span>Tracking läuft seit ${saaUhr(a.live.bettStart, ctx.tz)}`
+      + `${letzte ? ` · zuletzt ${SAA_PHASEN[SAA_PHASE[letzte.typ]].name} (${saaUhr(letzte.t, ctx.tz)})` : ""}</span>`);
+  }
+  const st = r.naechster && h.states[r.naechster];
+  const t = st ? Date.parse(st.state) : NaN;
+  if (Number.isFinite(t) && t > Date.now() - SAA_STD) {
+    const lb = r.label && h.states[r.label] ? h.states[r.label].state : "";
+    const label = lb && !["unknown", "unavailable", "alarm"].includes(lb) ? ` · ${saaEsc(lb)}` : "";
+    c.push(`<span class="chip"><ha-icon icon="mdi:alarm"></ha-icon>Nächster Wecker ${saaTagText(saaTeile(t, ctx.tz).key)} ${saaUhr(t, ctx.tz)}${label}</span>`);
+  }
+  return c.length ? `<div class="chips">${c.join("")}</div>` : "";
+}
+
+// Ganze Karte als HTML; gibt auch die Analyse und die gewählte Nacht zurück
+function saaHtml(karte, ctx) {
+  const d = ctx.d;
+  const laedt = !!(d && d.laedt);
+  const kopf = saaKopf(ctx, laedt);
+  if (!ctx.ents) {
+    return { html: `${kopf}<div class="leer">Keine Entitäten der Integration „Sleep as Android“ gefunden. Richte sie unter Einstellungen → Geräte & Dienste ein.</div>`, a: null, n: null };
+  }
+  if (!d || !d.geladen) {
+    const f = d && d.fehler ? `<div class="leer fehler">${saaEsc(d.fehler)}</div>` : `<div class="leer">Schlafdaten werden geladen …</div>`;
+    return { html: kopf + f, a: null, n: null };
+  }
+  const a = saaAnalyse(d, ctx.tz, ctx.jetzt, ctx.cfg);
+  ctx.zielMin = a.zielMin;
+  // Diagramme in der echten Breite zeichnen – so bleibt die Schrift am Handy lesbar
+  const W = Math.max(300, Math.min(1400, Math.round(ctx.breite || 640)));
+  const sortiert = a.alle.slice().sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
+  let gew = ctx.gewaehlt && a.proKey.get(ctx.gewaehlt) ? ctx.gewaehlt : null;
+  if (!gew) gew = a.live ? a.live.key : (sortiert.length ? sortiert[sortiert.length - 1].key : null);
+  const n = gew ? a.proKey.get(gew) : null;
+  if (n) n.laedtGeraeusche = !!ctx.laedtGeraeusche;
+  const o = [kopf, saaChips(ctx, a)];
+  if (d.fehler) o.push(`<div class="leer fehler">${saaEsc(d.fehler)}</div>`);
+  if (d.kalenderFehler) o.push(`<div class="notiz fehler">${saaEsc(d.kalenderFehler)} – die Karte rechnet ohne die Werte der App.</div>`);
+  if (!n) {
+    o.push(`<div class="leer">Noch keine Nacht gefunden. Starte das Schlaf-Tracking in Sleep as Android${ctx.kalender ? "" : " oder lass die App die Nächte in einen Kalender schreiben"}.</div>`);
+  } else {
+    const i = sortiert.findIndex((x) => x.key === gew);
+    const tz = ctx.tz;
+    o.push(`<div class="wahl"><button type="button" class="pfeil" data-a="zurueck"${i > 0 ? "" : " disabled"} title="Nacht davor" aria-label="Nacht davor"><ha-icon icon="mdi:chevron-left"></ha-icon></button>`
+      + `<div class="mitte"><b>${n.live ? "Heute Nacht" : `Nacht auf ${saaTagText(n.key, true)}`}</b>`
+      + `<small>${saaUhr(n.bettStart, tz)}–${n.live ? "jetzt" : saaUhr(n.bettEnde, tz)} · ${n.quelle === "kalender" ? "Werte der App" : n.quelle === "live" ? "aus den Live-Phasen" : "nur Tracking-Zeiten"}</small></div>`
+      + `<button type="button" class="pfeil" data-a="vor"${i < sortiert.length - 1 ? "" : " disabled"} title="Nacht danach" aria-label="Nacht danach"><ha-icon icon="mdi:chevron-right"></ha-icon></button></div>`);
+    o.push(saaKpis(n, a, tz));
+    if (n.notiz || (n.tags && n.tags.length) || n.ort) {
+      o.push(`<div class="notiz">${n.notiz ? `${saaEsc(n.notiz)} ` : ""}${(n.tags || []).map((t) => `<span class="tag">${saaEsc(t)}</span>`).join("")}${n.ort ? `<span class="tag">Ort: ${saaEsc(n.ort)}</span>` : ""}</div>`);
+    }
+    const svg = saaHypnoSvg(n, tz, ctx.jetzt, W);
+    if (svg) {
+      o.push(`<div class="diagramm">${svg}</div>`);
+      const leg = [];
+      if (n.segmente.length && n.phasenMin) {
+        const pm = n.phasenMin;
+        const summe = pm.wach + pm.leicht + pm.tief + pm.rem || 1;
+        for (const art of ["tief", "leicht", "rem", "wach"]) leg.push(`<span><i style="background:${SAA_PHASEN[art].farbe}"></i>${SAA_PHASEN[art].name} ${saaProzent(pm[art] / summe * 100)}</span>`);
+        leg.push("<span>Live-Phasen, nur ungefähr</span>");
+      } else if (n.graph && n.graph.length) {
+        for (const art of ["tief", "leicht", "rem", "wach"]) leg.push(`<span><i style="background:${SAA_PHASEN[art].farbe}"></i>${SAA_PHASEN[art].name}</span>`);
+        leg.push("<span>aus der Blockgrafik der App</span>");
+      }
+      if (n.schnarchEpisoden.length) leg.push(`<span><i style="background:${SAA_GERAEUSCHE.snore.farbe}"></i>Schnarchen</span>`);
+      if (n.antiSchnarchen && n.antiSchnarchen.length) leg.push(`<span><i style="background:#b71c1c"></i>Anti-Schnarchen</span>`);
+      for (const t of Object.keys(n.geraeuschZahl || {})) if (t !== "snore") leg.push(`<span><i style="background:${(SAA_GERAEUSCHE[t] || {}).farbe || "#9e9e9e"}"></i>${(SAA_GERAEUSCHE[t] || {}).name || t}</span>`);
+      if (n.wecker) leg.push(`<span><i style="background:#fb8c00;border-radius:50%"></i>Wecker · z Schlummern · ✓ aus</span>`);
+      if (n.smart && n.smart.ab) leg.push(`<span><i style="background:rgba(251,192,45,.45)"></i>smartes Aufwecken</span>`);
+      if (n.quelle === "kalender" && n.einschlafen >= 1) leg.push(`<span><i style="background:rgba(127,127,127,.35)"></i>Einschlafen</span>`);
+      o.push(`<div class="legende">${leg.join("")}</div>`);
+    }
+    const saetze = saaEinschaetzung(n, a, tz);
+    if (saetze.length) {
+      o.push(`<div class="text">${saetze.map((s) => `<p>${saaEsc(s)}</p>`).join("")}</div>`);
+      o.push(saaWg(karte, `nacht:${n.key}`, n.live ? "Schlaf heute Nacht (läuft)" : `Schlaf in der Nacht auf ${saaTagText(n.key, true)}`,
+        PebsWeitergeben.text(saetze, "", saaNachtKurztext(n, tz).split("\n").slice(1))));
+    }
+  }
+  // Verlauf der letzten Nächte
+  if (a.alle.length) {
+    const tz = ctx.tz;
+    o.push(`<div class="abschnitt"><div class="h">Letzte ${a.anzahl} Nächte<small>${saaTagText(a.keys[0])} bis ${saaTagText(a.keys[a.keys.length - 1])}</small></div>`);
+    o.push(saaSchnittKpis(a));
+    o.push(`<div class="unter">Schlafdauer und Qualität</div><div class="diagramm">${saaNaechteSvg(a, gew, tz, W)}</div>`);
+    o.push(`<div class="legende"><span><i style="background:${SAA_PHASEN.tief.farbe}"></i>Tiefschlaf</span><span><i style="background:${SAA_PHASEN.leicht.farbe}"></i>übriger Schlaf</span>`
+      + `<span><i style="background:${SAA_PHASEN.wach.farbe};opacity:.7"></i>wach im Bett</span><span><i style="background:#43a047;border-radius:50%"></i>Qualität (Punkte)</span></div>`);
+    const sn = saaSchnarchSvg(a, gew, W);
+    if (sn) o.push(`<div class="unter">Schnarchen (Minuten)</div><div class="diagramm">${sn}</div>`);
+    const zeiten = saaZeitenSvg(a, tz, gew, W);
+    if (zeiten) {
+      o.push(`<div class="unter">Schlafenszeiten</div><div class="diagramm">${zeiten}</div>`);
+      o.push(`<div class="legende"><span><i style="background:#9e9e9e;opacity:.55"></i>Einschlafen</span><span><i style="background:#5c6bc0"></i>Schlaf</span>`
+        + `<span><i style="background:${SAA_PHASEN.wach.farbe};opacity:.6"></i>bis Tracking-Ende</span><span><i style="background:#fb8c00;border-radius:50%"></i>erster Wecker</span>`
+        + `${a.schnitt.naechte > 1 ? "<span>- - - Schnitt Zubettgehen / Aufstehen</span>" : ""}</div>`);
+    }
+    o.push(saaTabelle(a, tz, gew));
+    const S = a.schnitt;
+    if (S.naechte) {
+      const zeilen = a.keys.slice().reverse().map((k) => a.proKey.get(k)).filter((x) => x && !x.live)
+        .map((x) => `${saaTagText(x.key)}: ${saaUhr(x.bettStart, tz)}–${saaUhr(x.bettEnde, tz)}, Schlaf ${saaDauer(x.dauer)}, Tief ${saaProzent(x.tief)}, Schnarchen ${x.schnarchen !== null && x.schnarchen !== undefined ? saaDauer(x.schnarchen, true) : "–"}, wach ${x.aufwachen !== null ? `${x.aufwachen}×` : "–"}${x.qualitaet ? `, Qualität ${x.qualitaet.punkte}` : ""}`);
+      o.push(saaWg(karte, `naechte:${a.keys[0]}:${a.letzter}`, `Schlaf der letzten ${a.anzahl} Nächte`, PebsWeitergeben.text(
+        `Schnitt aus ${S.naechte} ${S.naechte === 1 ? "Nacht" : "Nächten"}: Schlaf ${saaDauer(S.dauer)} (Ziel ${saaDauer(a.zielMin)}), Tiefschlaf ${saaProzent(S.tief)}, Schnarchen ${saaDauer(S.schnarchen, true)}, `
+        + `Qualität ${S.qualitaet !== null ? Math.round(S.qualitaet) : "–"}/100, im Bett ${saaUhrAbMittag(S.bett)}–${saaUhrAbMittag(S.auf)}, Schlafdefizit 7 Tage ${saaDauer(S.defizit)}.`,
+        "", zeilen)));
+    }
+    o.push("</div>");
+  }
+  o.push(saaErklaerungen(ctx, ctx.offen));
+  return { html: o.join(""), a, n };
+}
+
+// ----- Karte und Editor -------------------------------------------------------------------------------------------
+
+if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined") {
+  class SaaKarte extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" });
+      // Markieren und kopieren; Antippen von Diagrammteilen und Kacheln zeigt die Werte (nicht bei Nacht-Auswahl und Knöpfen)
+      this._mk = new PebsMarkieren(this.shadowRoot, { titel: true, aktionen: "[data-nacht], [data-a]" });
+      this._offen = new Set();
+      this._nacht = null;
+      this._laedtGross = new Set();
+      this.shadowRoot.addEventListener("click", (e) => this._klick(e));
+      this.shadowRoot.addEventListener("toggle", (e) => {
+        const el = e.target;
+        if (!el || !el.dataset || !el.dataset.d) return;
+        if (el.open) this._offen.add(el.dataset.d);
+        else this._offen.delete(el.dataset.d);
+      }, true);
+    }
+
+    static getConfigElement() {
+      return document.createElement("sleep-as-android-karte-editor");
+    }
+
+    static getStubConfig() {
+      return { titel: SAA_STANDARD.titel, naechte: SAA_STANDARD.naechte, ziel_stunden: SAA_STANDARD.ziel_stunden };
+    }
+
+    setConfig(cfg) {
+      if (!cfg || typeof cfg !== "object") throw new Error("Ungültige Konfiguration");
+      this._cfg = { ...cfg };
+      this._bindung = null;
+      if (this._hass) this._binden();
+      this._zeichnen();
+    }
+
+    set hass(h) {
+      const alt = this._hass;
+      this._hass = h;
+      if (!this._cfg) return;
+      if (this._binden()) return;
+      if (!alt || !this._ents) return;
+      let anders = false;
+      for (const [rolle, eid] of Object.entries(this._ents.rollen)) {
+        const st = h.states[eid];
+        if (!st || alt.states[eid] === st) continue;
+        anders = true;
+        if (this._d && SAA_EREIGNIS_ROLLEN.includes(rolle) && saaLiveEreignis(this._d, rolle, st)) {
+          if (rolle === "tracking" && st.attributes.event_type === "stopped") this._kalenderSpaeter();
+          this._d.karten.forEach((k) => k !== this && k._spaeterZeichnen());
+        }
+      }
+      if (anders) this._spaeterZeichnen();
+    }
+
+    connectedCallback() {
+      this._verbunden = true;
+      if (this._d) this._d.karten.add(this);
+      clearInterval(this._takt);
+      this._takt = setInterval(() => this._laden("neu"), 30 * SAA_MIN);
+      // Breite geändert (Handy gedreht, Spalten umgebrochen)? Dann die Diagramme passend neu zeichnen
+      if (!this._groesse && typeof ResizeObserver !== "undefined") {
+        this._groesse = new ResizeObserver(() => {
+          const el = this.shadowRoot.querySelector("ha-card");
+          const b = (el && el.clientWidth) || 0;
+          if (b && Math.abs(b - (this._breite || 0)) > 16) this._spaeterZeichnen();
+        });
+      }
+      if (this._groesse) this._groesse.observe(this);
+      this._laden("auto");
+      this._zeichnen();
+    }
+
+    disconnectedCallback() {
+      this._verbunden = false;
+      if (this._groesse) this._groesse.disconnect();
+      clearInterval(this._takt);
+      (this._kalTimer || []).forEach((t) => clearTimeout(t));
+      this._kalTimer = [];
+      clearTimeout(this._zeichnenTimer);
+      this._zeichnenTimer = null;
+      if (this._d) this._d.karten.delete(this);
+    }
+
+    getCardSize() {
+      return 14;
+    }
+
+    getGridOptions() {
+      return { columns: "full", min_columns: 6, rows: "auto" };
+    }
+
+    _anzahl() {
+      return Math.max(3, Math.min(60, Math.round(saaZahl(this._cfg.naechte) || SAA_STANDARD.naechte)));
+    }
+
+    // Entitäten, Kalender und Zwischenspeicher zuordnen; true, wenn sich etwas geändert hat
+    _binden() {
+      // Nur neu zuordnen, wenn sich Einstellungen, Entitätsregister oder der Kalender geändert haben
+      const kalDa = this._kalender ? !!this._hass.states[this._kalender] : null;
+      if (this._bindung && this._hass.entities === this._bindReg && kalDa === this._bindKal) return false;
+      this._bindReg = this._hass.entities;
+      const ents = saaEntitaeten(this._hass, this._cfg);
+      const kalender = saaKalenderFinden(this._hass, this._cfg);
+      const g = ents.gewaehlt;
+      const bindung = `${g ? g.id : "-"}|${g ? Object.values(g.rollen).join(",") : ""}|${kalender || "-"}|${this._anzahl()}`;
+      this._bindKal = kalender ? !!this._hass.states[kalender] : null;
+      if (bindung === this._bindung) return false;
+      this._bindung = bindung;
+      if (this._d) this._d.karten.delete(this);
+      this._ents = g;
+      this._geraete = ents.geraete;
+      this._kalender = kalender;
+      this._d = g ? saaSpeicher(`${g.id}|${kalender || "-"}|${this._anzahl()}`) : null;
+      if (this._d && this._verbunden) this._d.karten.add(this);
+      this._laden("auto");
+      this._zeichnen();
+      return true;
+    }
+
+    _laden(art = "auto") {
+      const d = this._d;
+      const h = this._hass;
+      if (!d || !h || !this._ents) return Promise.resolve();
+      if (d.laedt) return d.laedt;
+      const jetzt = Date.now();
+      let modus = art;
+      if (art === "auto") {
+        if (!d.geladen) modus = "voll";
+        else if (jetzt - d.geladen > 3 * SAA_MIN) modus = "neu";
+        else return Promise.resolve();
+      }
+      if (modus === "neu" && !d.geladen) modus = "voll";
+      d.laedt = (modus === "voll" ? saaVollLaden(d, h, this._ents.rollen, this._kalender, this._anzahl(), jetzt)
+        : saaNeuesLaden(d, h, this._ents.rollen, this._kalender, jetzt))
+        .then(() => {
+          d.fehler = null;
+        })
+        .catch((e) => {
+          d.fehler = `Schlafdaten nicht lesbar: ${(e && (e.message || e.code)) || e}`;
+        })
+        .finally(() => {
+          d.laedt = null;
+          if (!d.karten.has(this)) this._zeichnen();
+          d.karten.forEach((k) => k._zeichnen());
+        });
+      if (!d.karten.has(this)) this._zeichnen();
+      d.karten.forEach((k) => k._zeichnen());
+      return d.laedt;
+    }
+
+    // Nach dem Ende einer Nacht trägt die App sie in den Kalender ein – zweimal nachsehen
+    _kalenderSpaeter() {
+      (this._kalTimer || []).forEach((t) => clearTimeout(t));
+      this._kalTimer = [3, 16].map((m) => setTimeout(() => this._laden("neu"), m * SAA_MIN));
+    }
+
+    _spaeterZeichnen() {
+      if (this._zeichnenTimer) return;
+      this._zeichnenTimer = setTimeout(() => {
+        this._zeichnenTimer = null;
+        this._zeichnen();
+      }, 400);
+    }
+
+    _zeichnen() {
+      if (!this._cfg) return;
+      if (this._mk.halten(() => this._zeichnen())) return;
+      const karteEl = this.shadowRoot.querySelector("ha-card");
+      const breite = (karteEl && karteEl.clientWidth) || this.clientWidth || 0;
+      this._breite = breite;
+      const ctx = {
+        cfg: this._cfg, hass: this._hass, d: this._d, ents: this._ents, kalender: this._kalender, tz: saaTz(this._hass),
+        jetzt: Date.now(), gewaehlt: this._nacht, offen: this._offen, laedtGeraeusche: false, breite: breite ? breite - 28 : 640,
+      };
+      if (!this._hass) {
+        this.shadowRoot.innerHTML = `<style>${SAA_CSS}</style><ha-card>${saaKopf(ctx, false)}<div class="leer">Wird geladen …</div></ha-card>`;
+        return;
+      }
+      // Geräusche einer älteren Nacht fehlen? Dann nachladen
+      let r = saaHtml(this, ctx);
+      const n = r.n;
+      if (n && !n.mitGeraeuschen && !n.live && this._d && this._d.kleinVon !== null && n.bettStart >= this._d.kleinVon - SAA_TAG) {
+        const k = n.key;
+        if (!this._laedtGross.has(k)) {
+          this._laedtGross.add(k);
+          saaGrossNachladen(this._d, this._hass, this._ents.rollen, n.schlafStart - 10 * SAA_MIN, n.schlafEnde + 10 * SAA_MIN)
+            .catch(() => {})
+            .finally(() => {
+              this._laedtGross.delete(k);
+              this._d.karten.forEach((kt) => kt._zeichnen());
+              this._zeichnen();
+            });
+        }
+        ctx.laedtGeraeusche = true;
+        r = saaHtml(this, ctx);
+      }
+      this._a = r.a;
+      this._gew = r.n ? r.n.key : null;
+      this.shadowRoot.innerHTML = `<style>${SAA_CSS}</style><ha-card>${r.html}</ha-card>`;
+    }
+
+    _klick(e) {
+      if (this._mk.markiert()) return;
+      let ziel = null;
+      for (const el of e.composedPath()) {
+        if (el === this.shadowRoot) break;
+        if (el && el.nodeType === 1 && (el.hasAttribute("data-a") || el.hasAttribute("data-nacht"))) {
+          ziel = el;
+          break;
+        }
+      }
+      if (!ziel) return;
+      const a = ziel.getAttribute("data-a");
+      if (a === "neu") {
+        this._laden("voll");
+        return;
+      }
+      if (a === "zurueck" || a === "vor") {
+        if (!this._a) return;
+        const keys = this._a.alle.map((x) => x.key).sort();
+        const i = keys.indexOf(this._gew);
+        const j = a === "zurueck" ? i - 1 : i + 1;
+        if (i >= 0 && j >= 0 && j < keys.length) {
+          this._nacht = keys[j];
+          this._zeichnen();
+        }
+        return;
+      }
+      const key = ziel.getAttribute("data-nacht");
+      if (key && this._a && this._a.proKey.get(key)) {
+        this._nacht = key;
+        this._zeichnen();
+      }
+    }
+  }
+
+  // HA lädt seine Formular-Bausteine (ha-selector, ha-form) erst mit einem Editor – einmal den Editor der
+  // Entitäten-Karte laden, dann sind sie da.
+  let saaFormularVersprechen = null;
+  const saaFormularLaden = () => {
+    if (!saaFormularVersprechen) {
+      saaFormularVersprechen = (async () => {
+        try {
+          if (window.loadCardHelpers) {
+            const helpers = await window.loadCardHelpers();
+            const c = await helpers.createCardElement({ type: "entities", entities: [] });
+            if (c && c.constructor && c.constructor.getConfigElement) await c.constructor.getConfigElement();
+          }
+        } catch (e) {
+          /* egal – die Auswahlfelder kommen dann mit dem Editor */
+        }
+      })();
+    }
+    return saaFormularVersprechen;
+  };
+
+  class SaaEditor extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" });
+      PebsLeeren.anbinden(this.shadowRoot); // ✕ zum Leeren in allen Eingabefeldern
+      this._cfg = {};
+    }
+
+    setConfig(cfg) {
+      this._cfg = { ...cfg };
+      this._werteSetzen();
+    }
+
+    set hass(h) {
+      this._hass = h;
+      if (!this._gebaut) this._bauen();
+      else this.shadowRoot.querySelectorAll("ha-selector").forEach((s) => {
+        s.hass = h;
+      });
+    }
+
+    async _bauen() {
+      this._gebaut = true;
+      this.shadowRoot.innerHTML = `<style>
+        .ed { display: grid; gap: 14px; padding: 4px 0; }
+        label.feld { display: grid; gap: 4px; font-size: .9em; color: var(--secondary-text-color); }
+        input { font: inherit; font-size: 1rem; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--divider-color, #ccc);
+          background: var(--card-background-color, #fff); color: var(--primary-text-color); box-sizing: border-box; width: 100%; }
+        .hilfe { font-size: .8em; color: var(--secondary-text-color); }
+        .zwei { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      </style>
+      <div class="ed">
+        <label class="feld">Überschrift<input type="text" data-k="titel" placeholder="${SAA_STANDARD.titel}"></label>
+        <div><ha-selector data-k="kalender"></ha-selector><div class="hilfe">Kalender, in den Sleep as Android die Nächte schreibt – leer = automatisch suchen</div></div>
+        <div><ha-selector data-k="geraet"></ha-selector><div class="hilfe">Gerät der Integration „Sleep as Android“ – leer = das mit den neuesten Ereignissen</div></div>
+        <div class="zwei">
+          <label class="feld">Nächte im Verlauf<input type="number" data-k="naechte" min="3" max="60" step="1" placeholder="${SAA_STANDARD.naechte}"></label>
+          <label class="feld">Ziel-Schlafdauer (Stunden)<input type="number" data-k="ziel_stunden" min="4" max="12" step="0.25" placeholder="${String(SAA_STANDARD.ziel_stunden).replace(".", ",")}"></label>
+        </div>
+        <div class="hilfe">peBs Sleep as Android ${SAA_VERSION}</div>
+      </div>`;
+      this.shadowRoot.querySelectorAll("input[data-k]").forEach((el) => {
+        el.addEventListener("change", () => this._eingabe(el));
+        el.addEventListener("input", () => {
+          if (el.type === "text") this._eingabe(el);
+        });
+      });
+      await saaFormularLaden();
+      const sel = {
+        kalender: { selector: { entity: { domain: "calendar" } }, label: "Kalender der App" },
+        geraet: { selector: { device: { integration: "sleep_as_android" } }, label: "Gerät" },
+      };
+      this.shadowRoot.querySelectorAll("ha-selector").forEach((s) => {
+        const k = s.getAttribute("data-k");
+        s.hass = this._hass;
+        s.selector = sel[k].selector;
+        s.label = sel[k].label;
+        s.required = false;
+        s.addEventListener("value-changed", (ev) => this._setzen(k, ev.detail ? ev.detail.value : null));
+      });
+      this._werteSetzen();
+    }
+
+    _werteSetzen() {
+      if (!this._gebaut || !this.shadowRoot) return;
+      this.shadowRoot.querySelectorAll("input[data-k]").forEach((el) => {
+        const v = this._cfg[el.getAttribute("data-k")];
+        const neu = v === undefined || v === null ? "" : String(v);
+        if (el !== this.shadowRoot.activeElement && el.value !== neu) el.value = neu;
+      });
+      this.shadowRoot.querySelectorAll("ha-selector").forEach((s) => {
+        s.value = this._cfg[s.getAttribute("data-k")] || undefined;
+      });
+    }
+
+    _eingabe(el) {
+      const k = el.getAttribute("data-k");
+      if (el.type === "number") {
+        const v = saaZahl(el.value);
+        this._setzen(k, v === null ? null : v);
+      } else {
+        this._setzen(k, el.value);
+      }
+    }
+
+    _setzen(k, v) {
+      const cfg = { ...this._cfg };
+      if (v === null || v === undefined || v === "") delete cfg[k];
+      else cfg[k] = v;
+      if (JSON.stringify(cfg) === JSON.stringify(this._cfg)) return;
+      this._cfg = cfg;
+      this.dispatchEvent(new CustomEvent("config-changed", { detail: { config: cfg }, bubbles: true, composed: true }));
+    }
+  }
+
+  if (!customElements.get("sleep-as-android-karte")) customElements.define("sleep-as-android-karte", SaaKarte);
+  if (!customElements.get("sleep-as-android-karte-editor")) customElements.define("sleep-as-android-karte-editor", SaaEditor);
+  window.customCards = window.customCards || [];
+  if (!window.customCards.some((c) => c.type === "sleep-as-android-karte")) {
+    window.customCards.push({
+      type: "sleep-as-android-karte", name: "peBs Sleep as Android",
+      description: "Schlaf aus Sleep as Android: letzte Nacht mit Verlauf, Tiefschlaf, Schnarchen, Aufwachen, Wecker und Schlafqualität, dazu die letzten Nächte als Diagramme",
+      preview: false, documentationURL: "https://github.com/bryce2071/peBs-sleep-as-android-ha",
+    });
+  }
+  console.info("%c PEBS SLEEP AS ANDROID %c " + SAA_VERSION, "background:#3949ab;color:#fff", "");
+}
+
+// Für Tests (Node): reine Funktionen ohne Browser
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    SAA_VERSION, saaKalenderLesen, saaGraphStufen, saaEreignisseAusVerlauf, saaSitzungen, saaSegmente, saaWachPhasen,
+    saaEpisoden, saaNaechte, saaNachtAuswerten, saaQualitaet, saaAnalyse, saaEntitaeten, saaKalenderFinden, saaLiveEreignis,
+    saaSpeicher, saaVollLaden, saaNeuesLaden, saaGrossNachladen, saaHtml, saaHypnoSvg, saaNaechteSvg, saaZeitenSvg,
+    saaSchnarchSvg, saaTeile, saaUhr, saaDauer, saaNachtKey, saaTagText, saaKeyPlus, SAA_SPEICHER,
+  };
+}
